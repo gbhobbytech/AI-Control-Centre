@@ -135,6 +135,8 @@ Agent is configured as **model + harness**.
 
 A harness can combine one or more services with the interface that should open when the environment is ready. This keeps the Agent task independent of any single automation runtime.
 
+By default Agent also starts your local llama.cpp model. For a harness that manages its own model or provider, untick **This agent uses the local model** when adding it (or set `uses_local_model = false` on the harness in `profiles.toml`). AI Control Centre then starts only the harness's own services. Cloud access and API keys are configured inside the agent itself, never here.
+
 ## Configuration
 
 AI Control Centre uses TOML configuration for:

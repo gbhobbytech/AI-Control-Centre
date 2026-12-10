@@ -668,10 +668,14 @@ def load_harnesses(path: Path, services: dict[str, ServiceConfig]) -> dict[str, 
         open_service = _optional_str(raw, "open_service", context)
         if open_service is not None and open_service not in harness_services:
             raise ConfigError(f"{context}: open_service must be one of the harness services")
+        uses_local_model = raw.get("uses_local_model", True)
+        if not isinstance(uses_local_model, bool):
+            raise ConfigError(f"{context}: 'uses_local_model' must be true or false")
         harnesses[harness_id] = HarnessConfig(
             id=harness_id,
             display_name=_require_str(raw, "display_name", context),
             services=harness_services,
+            uses_local_model=uses_local_model,
             open_service=open_service,
         )
     return harnesses
@@ -772,13 +776,29 @@ def _service_closure(
     return seen
 
 
+def profile_base_services(
+    profile: ProfileConfig, harnesses: Mapping[str, HarnessConfig]
+) -> tuple[str, ...]:
+    """The profile's own services (normally the local LLM server).
+
+    A harness that manages its own model or provider (uses_local_model is
+    false) replaces them: only the harness's services start. The profile keeps
+    its base services in the configuration, so choosing a different harness
+    later brings the local model back.
+    """
+    harness = harnesses.get(profile.harness) if profile.harness else None
+    if harness is not None and not harness.uses_local_model:
+        return ()
+    return profile.services
+
+
 def environment_services(
     profile: ProfileConfig,
     services: Mapping[str, ServiceConfig],
     harnesses: Mapping[str, HarnessConfig],
 ) -> set[str]:
     """Every service a task environment would start, including dependencies."""
-    roots = list(profile.services)
+    roots = list(profile_base_services(profile, harnesses))
     harness = harnesses.get(profile.harness) if profile.harness else None
     if harness is not None:
         roots.extend(harness.services)

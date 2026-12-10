@@ -237,6 +237,8 @@ def save_preferences(
         raw_harness["services"] = list(harness.services)
         if harness.open_service:
             raw_harness["open_service"] = harness.open_service
+        if not harness.uses_local_model:
+            raw_harness["uses_local_model"] = False
 
     profile_table = profiles.setdefault("profiles", {})
     # Only profiles that already exist are updated. Creating an empty table

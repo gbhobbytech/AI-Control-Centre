@@ -209,6 +209,9 @@ def _harness_slug(text: str) -> str:
     return value or "agent_harness"
 
 
+NO_LOCAL_MODEL_NOTE = "This agent manages its own model, so no local model will be started for it. Your choice is kept in case you switch agents."
+
+
 class CustomHarnessDialog(tk.Toplevel):
     """Create or edit a harness from already configured services."""
 
@@ -230,6 +233,7 @@ class CustomHarnessDialog(tk.Toplevel):
         }
         self.open_var = tk.StringVar(value="None")
         self.open_label_to_id: dict[str, str] = {}
+        self.uses_model_var = tk.BooleanVar(value=existing.uses_local_model if existing else True)
 
         outer = ttk.Frame(self, padding=16)
         outer.pack(fill="both", expand=True)
@@ -265,8 +269,18 @@ class CustomHarnessDialog(tk.Toplevel):
         self.open_button.grid(row=3, column=1, sticky="ew", pady=(12, 6))
         self._refresh_open_menu(existing.open_service if existing else None)
 
+        ttk.Checkbutton(
+            outer, text="This agent uses the local model (starts the llama.cpp server)",
+            variable=self.uses_model_var,
+        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        ttk.Label(
+            outer,
+            text="Untick this if the agent manages its own model or provider. Cloud access and keys are set up inside the agent, not here.",
+            style="Muted.TLabel", wraplength=620,
+        ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(2, 0))
+
         actions = ttk.Frame(outer)
-        actions.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(16, 0))
+        actions.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(16, 0))
         actions.columnconfigure(0, weight=1)
         ttk.Button(actions, text="Cancel", command=self.destroy).grid(row=0, column=1, padx=4)
         ttk.Button(actions, text="Save harness", style="Primary.TButton", command=self._save).grid(row=0, column=2, padx=(4, 0))
@@ -317,6 +331,7 @@ class CustomHarnessDialog(tk.Toplevel):
             display_name=name,
             services=services,
             open_service=open_service,
+            uses_local_model=self.uses_model_var.get(),
         )
         self.on_saved(harness)
         self.destroy()
@@ -454,8 +469,12 @@ class SettingsWindow(tk.Toplevel):
         self.harness_menu = HarnessMenu(parent, self.harness_var)
         self.harness_menu.grid(row=5, column=1, columnspan=2, sticky="ew", pady=6)
         self.harness_menu.set_harnesses(self.state_data.harnesses, self.state_data.agent_harness, allow_none=True)
-        ttk.Label(parent, text="The harness supplies the agent runtime/interface; the Agent task still uses the selected LLM.", style="Muted.TLabel", wraplength=620).grid(row=6, column=0, columnspan=3, sticky="w", pady=(2, 0))
+        ttk.Label(parent, text="The harness supplies the agent runtime/interface. Unless it manages its own model, the Agent task uses the selected LLM.", style="Muted.TLabel", wraplength=620).grid(row=6, column=0, columnspan=3, sticky="w", pady=(2, 0))
+        self.agent_model_note = ttk.Label(parent, text=NO_LOCAL_MODEL_NOTE, style="Muted.TLabel", wraplength=620)
+        self.agent_model_note.grid(row=7, column=0, columnspan=3, sticky="w", pady=(2, 0))
+        self.harness_var.trace_add("write", lambda *_args: self._update_agent_model_state())
         self._refresh_model_menus()
+        self._update_agent_model_state()
 
     def _build_harnesses(self, parent) -> None:
         parent.columnconfigure(0, weight=1)
@@ -672,6 +691,24 @@ class SettingsWindow(tk.Toplevel):
         self.notebook.select(self.tuning_scroll)
         self.tuning.select_model(model_id)
 
+    def _agent_uses_local_model(self) -> bool:
+        harness_id = self.harness_menu.selected_id() if self.harness_menu is not None else None
+        harness = self.state_data.harnesses.get(harness_id) if harness_id else None
+        return harness is None or harness.uses_local_model
+
+    def _update_agent_model_state(self) -> None:
+        menu = self.model_menus.get("agent")
+        note = getattr(self, "agent_model_note", None)
+        if menu is None or note is None:
+            return
+        uses_model = self._agent_uses_local_model()
+        menu.configure(state="normal" if uses_model else "disabled")
+        if uses_model:
+            note.grid_remove()
+        else:
+            note.grid()
+        self._update_task_tuning_warning("agent")
+
     def _refresh_model_menus(self) -> None:
         for task, menu in self.model_menus.items():
             selected = menu.selected_id() or self.state_data.task_models.get(task)
@@ -685,7 +722,9 @@ class SettingsWindow(tk.Toplevel):
             return
         model_id = menu.selected_id()
         model = self.state_data.models.get(model_id) if model_id else None
-        if model is not None and model.complete and not model.tuning_reviewed:
+        if task == "agent" and not self._agent_uses_local_model():
+            warning.grid_remove()
+        elif model is not None and model.complete and not model.tuning_reviewed:
             warning.grid()
         else:
             warning.grid_remove()
@@ -734,6 +773,10 @@ class SettingsWindow(tk.Toplevel):
             model_id = menu.selected_id()
             if task == "agent" and harness_id is None:
                 self.state_data.task_models[task] = None
+                continue
+            if task == "agent" and not self._agent_uses_local_model():
+                # Kept for if the user switches back, but not required to be tuned.
+                self.state_data.task_models[task] = model_id
                 continue
             if model_id is not None:
                 selected_task_models[task] = model_id
@@ -914,8 +957,21 @@ class ChoiceList(ttk.Frame):
         self.scrollbar = ttk.Scrollbar(self, orient="vertical", command=self.listbox.yview)
         self.listbox.configure(yscrollcommand=self.scrollbar.set)
         self._ids: list[str | None] = []
+        self._enabled = True
+        self._normal_colours = {
+            "fg": self.listbox.cget("fg"),
+            "selectforeground": self.listbox.cget("selectforeground"),
+        }
 
     def _fill(self, items: list[tuple[str | None, str]], selected_id: str | None, empty_text: str) -> None:
+        was_enabled = self._enabled
+        self.listbox.configure(state="normal")  # a disabled Listbox ignores edits
+        try:
+            self._fill_items(items, selected_id, empty_text)
+        finally:
+            self.set_enabled(was_enabled)
+
+    def _fill_items(self, items: list[tuple[str | None, str]], selected_id: str | None, empty_text: str) -> None:
         self.listbox.delete(0, "end")
         self._ids = []
         if not items:
@@ -941,6 +997,15 @@ class ChoiceList(ttk.Frame):
     def set_harnesses(self, harnesses, selected_id: str | None) -> None:
         items = [(harness_id, harness.display_name) for harness_id, harness in harnesses.items()]
         self._fill(items, selected_id, "No harness configured - scan or add one below.")
+
+    def set_enabled(self, enabled: bool) -> None:
+        """Grey the list out (keeping its selection) or make it usable again."""
+        self._enabled = enabled
+        if enabled:
+            self.listbox.configure(state="normal", **self._normal_colours)
+        else:
+            grey = ttk.Style().lookup("Muted.TLabel", "foreground") or "gray50"
+            self.listbox.configure(state="disabled", fg=grey, selectforeground=grey)
 
     def select(self, item_id: str | None) -> None:
         self.listbox.selection_clear(0, "end")
@@ -1331,6 +1396,10 @@ class SetupWizard(tk.Toplevel):
             menu.set_models(self.session.models, draft.task_models.get(task))
             self.task_menus[task] = menu
             row += 1
+            if task == "agent":
+                self.agent_model_note = ttk.Label(body, text=NO_LOCAL_MODEL_NOTE, style="Muted.TLabel", wraplength=650)
+                self.agent_model_note.grid(row=row, column=1, columnspan=2, sticky="w")
+                row += 1
 
         self.harness_menu = None
         if draft.environments.get("agent"):
@@ -1339,11 +1408,28 @@ class SetupWizard(tk.Toplevel):
             self.harness_menu = ChoiceList(body)
             self.harness_menu.grid(row=row + 1, column=1, columnspan=2, sticky="ew", pady=6)
             self.harness_menu.set_harnesses(draft.harnesses, draft.agent_harness)
+            self.harness_menu.listbox.bind("<<ListboxSelect>>", lambda _event: self._update_agent_model_state())
             actions = ttk.Frame(body)
             actions.grid(row=row + 2, column=1, columnspan=2, sticky="w", pady=4)
             ttk.Button(actions, text="Scan for Harnesses", command=self._scan_harnesses).pack(side="left")
             ttk.Button(actions, text="Add Custom Harness", command=self._add_custom_harness).pack(side="left", padx=8)
-            ttk.Label(body, text="The harness supplies the agent runtime and interface; Agent still uses the model chosen above.", style="Muted.TLabel", wraplength=650).grid(row=row + 3, column=0, columnspan=3, sticky="w", pady=(6, 0))
+            ttk.Label(body, text="The harness supplies the agent runtime and interface. Unless it manages its own model, Agent uses the model chosen above.", style="Muted.TLabel", wraplength=650).grid(row=row + 3, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        self._update_agent_model_state()
+
+    def _update_agent_model_state(self) -> None:
+        """Grey out the Agent model list when the chosen harness brings its own model."""
+        menu = self.task_menus.get("agent") if hasattr(self, "task_menus") else None
+        note = getattr(self, "agent_model_note", None)
+        if menu is None or note is None:
+            return
+        harness_id = self.harness_menu.selected_id() if self.harness_menu is not None else None
+        harness = self.session.draft.harnesses.get(harness_id) if harness_id else None
+        uses_model = harness is None or harness.uses_local_model
+        menu.set_enabled(uses_model)
+        if uses_model:
+            note.grid_remove()
+        else:
+            note.grid()
 
     def _roots_from_text(self) -> list[Path]:
         return [Path(line.strip()).expanduser() for line in self.root_text.get("1.0", "end-1c").splitlines() if line.strip()]

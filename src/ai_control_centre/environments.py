@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 
-from .config import AppConfig, environment_services
+from .config import AppConfig, environment_services, profile_base_services
 from .domain import ProcessServiceConfig, ProfileConfig, TASK_IDS
 
 
@@ -110,7 +110,7 @@ def evaluate_profile(config: AppConfig, profile_id: str) -> EnvironmentStatus:
             Availability.DISABLED,
             f"{profile.display_name} is turned off. Enable it in Setup to use it.",
         )
-    for service_id in profile.services:
+    for service_id in profile_base_services(profile, config.harnesses):
         if service_id not in config.services:
             return status(
                 Availability.MISSING_SERVICE,

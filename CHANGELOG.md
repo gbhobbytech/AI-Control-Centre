@@ -4,6 +4,13 @@ Notable changes to AI Control Centre are recorded here.
 
 This file is intentionally concise. Detailed implementation history remains available in the Git commit log.
 
+## Unreleased
+
+- Added `uses_local_model` for Agent harnesses. A harness that manages its own model or provider (for example a tool configured for a cloud service) can now run without starting the local llama.cpp server.
+- Settings and the Setup Wizard grey out the Agent model list for such a harness, keep the previous choice, and explain why.
+- The custom harness dialog has a "This agent uses the local model" option.
+- AI Control Centre still does not manage cloud access, API keys or provider settings.
+
 ## 1.1.1
 
 - Added power-of-two sliders for model context and maximum reply tokens.

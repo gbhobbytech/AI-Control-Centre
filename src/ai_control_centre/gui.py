@@ -16,7 +16,7 @@ except ImportError as exc:  # pragma: no cover - depends on host packaging
         "Tkinter is not available. Install the distribution package that provides Python Tk support."
     ) from exc
 
-from .config import ConfigError, load_app_config
+from .config import ConfigError, load_app_config, profile_base_services
 from .environments import evaluate_profile
 from .ui_utils import HoverTip
 from .feedback import (
@@ -744,11 +744,15 @@ class ControlCentreWindow(tk.Tk):
             if any(
                 isinstance(self.config_data.services[sid], ProcessServiceConfig)
                 and self.config_data.services[sid].uses_model
-                for sid in self.manager.dependency_order(profile.services)
+                for sid in self.manager.dependency_order(
+                    profile_base_services(profile, self.config_data.harnesses)
+                )
             )
             else None
         )
-        if not self._review_model_before_start(profile.services, model):
+        if not self._review_model_before_start(
+            profile_base_services(profile, self.config_data.harnesses), model
+        ):
             return False
         model_text = f" with {self._model_display(model)}" if model else ""
 

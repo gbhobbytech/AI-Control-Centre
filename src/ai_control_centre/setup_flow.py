@@ -121,6 +121,15 @@ class SetupDraft:
         return any(self.environments.get(task, False) for task in LLM_ENVIRONMENTS)
 
     @property
+    def agent_needs_model(self) -> bool:
+        """False when the chosen Agent harness manages its own model or provider."""
+        harness = self.harnesses.get(self.agent_harness) if self.agent_harness else None
+        return harness is None or harness.uses_local_model
+
+    def task_needs_model(self, task: str) -> bool:
+        return task != "agent" or self.agent_needs_model
+
+    @property
     def needs_comfyui(self) -> bool:
         return self.environments.get("image", False)
 
@@ -334,6 +343,8 @@ class SetupSession:
         chosen: list[str] = []
         for task in LLM_ENVIRONMENTS:
             model_id = self.draft.task_models.get(task)
+            if not self.draft.task_needs_model(task):
+                continue
             if self.draft.environments.get(task) and model_id and model_id not in chosen:
                 chosen.append(model_id)
         return chosen
@@ -453,6 +464,8 @@ class SetupSession:
             issues.append(Issue(STEP_MODELS, "Add at least one folder that contains GGUF models.", llm))
         for task in llm:
             name = ENVIRONMENT_NAMES[task]
+            if not draft.task_needs_model(task):
+                continue
             model_id = draft.task_models.get(task)
             if model_id is None:
                 issues.append(Issue(STEP_MODELS, f"Choose a model for {name}.", (task,)))
@@ -571,6 +584,9 @@ class SetupSession:
         if draft.needs_llama:
             model_lines = []
             for task in self._llm_enabled():
+                if not draft.task_needs_model(task):
+                    model_lines.append(f"{ENVIRONMENT_NAMES[task]}: no local model (the harness manages its own)")
+                    continue
                 model_id = draft.task_models.get(task)
                 model = self.models.get(model_id) if model_id else None
                 model_lines.append(f"{ENVIRONMENT_NAMES[task]}: {model.display_name if model else model_id or 'not selected'}")

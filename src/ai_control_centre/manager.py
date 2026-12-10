@@ -4,7 +4,7 @@ from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 
-from .config import AppConfig
+from .config import AppConfig, profile_base_services
 from .docker_service import DockerService
 from .domain import DockerServiceConfig, ProcessServiceConfig, TerminalServiceConfig, ServiceState
 from .models import render_model_args, smallest_complete_model
@@ -622,7 +622,7 @@ class ServiceManager:
         return self.get(service_id).stop()
 
     def _profile_services(self, profile) -> tuple[str, ...]:
-        services = list(profile.services)
+        services = list(profile_base_services(profile, self.config.harnesses))
         if profile.harness:
             harness = self.config.harnesses.get(profile.harness)
             if harness is None:

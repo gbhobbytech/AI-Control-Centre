@@ -144,6 +144,9 @@ class HarnessConfig:
     display_name: str
     services: tuple[str, ...]
     open_service: str | None = None
+    # False for a harness that manages its own model or provider. The Agent
+    # task then starts only the harness's own services, not the local LLM.
+    uses_local_model: bool = True
 
 
 @dataclass(frozen=True)
