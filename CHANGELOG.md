@@ -10,6 +10,7 @@ This file is intentionally concise. Detailed implementation history remains avai
 - Settings and the Setup Wizard grey out the Agent model list for such a harness, keep the previous choice, and explain why.
 - The custom harness dialog has a "This agent uses the local model" option.
 - AI Control Centre still does not manage cloud access, API keys or provider settings.
+- Added agent presets: a preset can now describe an agent tool (opens in a browser, in a terminal, or runs in the background; whether it uses the local model; how to find and install it) and add both its service and its Agent harness. DeepSeek Harness and OpenCode are included. Presets hold no provider settings or credentials.
 
 ## 1.1.1
 

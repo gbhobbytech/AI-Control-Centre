@@ -4,6 +4,12 @@ A preset is a service definition from services.toml with {preset.NAME}
 placeholders for machine-specific values such as installation paths and
 ports. Presets ship with the application under ``presets/``.
 
+Agent presets additionally carry an ``[agent]`` table that describes how a
+tool is used (in a browser, in a terminal or in the background), whether it
+needs the local model, how to recognise and install it. Applying one adds the
+service and an Agent harness for it. Presets never contain provider settings,
+API keys or other cloud configuration; those belong inside the agent itself.
+
 Merge rule: a preset never changes a service the user already has. Applying
 a preset either adds a service that does not exist yet (appended to
 services.toml so existing comments and layout survive), or leaves the
@@ -19,11 +25,18 @@ from importlib import resources
 from pathlib import Path
 from typing import Any, Mapping
 
-from .config import ConfigError, load_services
+from .config import ConfigError, load_harnesses, load_services
+from .domain import HarnessConfig
 from .preferences import append_toml_table
 
 _PLACEHOLDER = re.compile(r"\{preset\.([A-Za-z_][A-Za-z0-9_]*)\}")
 _VARIABLE_KINDS = {"text", "path", "port"}
+
+# How a person uses an agent once it is running:
+#   browser    - it serves a web page that opens in the browser
+#   terminal   - it runs in a terminal window you type into
+#   background - it runs quietly and other tools connect to it
+LAUNCH_STYLES = ("browser", "terminal", "background")
 
 
 class PresetError(ValueError):
@@ -43,6 +56,20 @@ class PresetVariable:
 
 
 @dataclass(frozen=True)
+class AgentInfo:
+    """Plain-language facts about an agent tool, kept apart from the service."""
+
+    launch: str
+    uses_local_model: bool
+    summary: str = ""
+    executable_names: tuple[str, ...] = ()
+    search_paths: tuple[str, ...] = ()
+    install_command: str | None = None
+    install_hint: str = ""
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class ServicePreset:
     id: str
     display_name: str
@@ -51,6 +78,11 @@ class ServicePreset:
     description: str = ""
     variables: Mapping[str, PresetVariable] = field(default_factory=dict)
     service: Mapping[str, Any] = field(default_factory=dict)
+    agent: AgentInfo | None = None
+
+    @property
+    def is_agent(self) -> bool:
+        return self.agent is not None
 
     def resolve_values(self, values: Mapping[str, str]) -> dict[str, str]:
         unknown = sorted(set(values) - set(self.variables))
@@ -144,6 +176,8 @@ def parse_preset(data: Mapping[str, Any], source: str) -> ServicePreset:
     if undefined:
         raise PresetError(f"{source}: undefined placeholder(s): {', '.join(undefined)}")
 
+    agent = _parse_agent(data.get("agent"), service, source)
+
     return ServicePreset(
         id=meta["id"],
         display_name=meta["display_name"],
@@ -152,6 +186,53 @@ def parse_preset(data: Mapping[str, Any], source: str) -> ServicePreset:
         description=str(meta.get("description", "")),
         variables=variables,
         service=service,
+        agent=agent,
+    )
+
+
+def _string_tuple(raw: Mapping[str, Any], key: str, source: str) -> tuple[str, ...]:
+    value = raw.get(key, [])
+    if not isinstance(value, list) or not all(isinstance(item, str) and item.strip() for item in value):
+        raise PresetError(f"{source}: [agent] '{key}' must be a list of non-empty strings")
+    return tuple(value)
+
+
+def _parse_agent(raw: Any, service: Mapping[str, Any], source: str) -> AgentInfo | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise PresetError(f"{source}: [agent] must be a table")
+    launch = raw.get("launch")
+    if launch not in LAUNCH_STYLES:
+        raise PresetError(f"{source}: [agent] 'launch' must be one of: {', '.join(LAUNCH_STYLES)}")
+    uses_local_model = raw.get("uses_local_model")
+    if not isinstance(uses_local_model, bool):
+        raise PresetError(f"{source}: [agent] 'uses_local_model' must be true or false")
+    for key in ("summary", "install_hint"):
+        if not isinstance(raw.get(key, ""), str):
+            raise PresetError(f"{source}: [agent] '{key}' must be text")
+    install_command = raw.get("install_command")
+    if install_command is not None and (not isinstance(install_command, str) or "\n" in install_command):
+        raise PresetError(f"{source}: [agent] 'install_command' must be a single line of text")
+
+    service_type = service.get("type")
+    if launch == "terminal" and service_type != "terminal":
+        raise PresetError(f"{source}: a terminal agent needs a service of type 'terminal'")
+    if launch == "browser":
+        if service_type == "terminal":
+            raise PresetError(f"{source}: a browser agent cannot use a terminal service")
+        if not isinstance(service.get("open_url"), str) or not service["open_url"].strip():
+            raise PresetError(f"{source}: a browser agent needs an open_url in [service]")
+
+    return AgentInfo(
+        launch=launch,
+        uses_local_model=uses_local_model,
+        summary=str(raw.get("summary", "")),
+        executable_names=_string_tuple(raw, "executable_names", source),
+        search_paths=_string_tuple(raw, "search_paths", source),
+        install_command=install_command,
+        install_hint=str(raw.get("install_hint", "")),
+        warnings=_string_tuple(raw, "warnings", source),
     )
 
 
@@ -169,6 +250,11 @@ def list_presets() -> dict[str, ServicePreset]:
         preset = parse_preset(data, entry.name)
         presets[preset.id] = preset
     return presets
+
+
+def list_agent_presets() -> dict[str, ServicePreset]:
+    """Bundled presets that describe an agent tool, keyed by preset id."""
+    return {pid: preset for pid, preset in list_presets().items() if preset.is_agent}
 
 
 def load_preset(preset_id: str) -> ServicePreset:
@@ -271,3 +357,77 @@ def apply_preset(
         validate=validate,
     )
     return plan
+
+
+# --- Agent presets -----------------------------------------------------------
+
+
+def agent_harness_for(preset: ServicePreset, service_id: str | None = None) -> HarnessConfig:
+    """The Agent harness that goes with an agent preset's service."""
+    if preset.agent is None:
+        raise PresetError(f"Preset '{preset.id}' does not describe an agent")
+    service_id = service_id or preset.service_id
+    return HarnessConfig(
+        id=service_id,
+        display_name=preset.display_name,
+        services=(service_id,),
+        # A terminal or background agent has no page to open once it is ready.
+        open_service=service_id if preset.agent.launch == "browser" else None,
+        uses_local_model=preset.agent.uses_local_model,
+    )
+
+
+@dataclass(frozen=True)
+class AgentApplyResult:
+    service: PresetMergePlan
+    harness: HarnessConfig
+    harness_added: bool  # False: a harness with this id already existed and was kept
+
+
+def apply_agent_preset(
+    config_dir: Path,
+    preset: ServicePreset,
+    values: Mapping[str, str],
+    service_id: str | None = None,
+) -> AgentApplyResult:
+    """Add an agent's service to services.toml and its harness to profiles.toml.
+
+    Nothing existing is modified: a service or harness with the same id is kept
+    as it is. This does not choose the Agent harness for the Agent task.
+    """
+    harness = agent_harness_for(preset, service_id)
+    profiles_path = config_dir / "profiles.toml"
+    profiles: dict[str, Any] = {}
+    if profiles_path.exists():
+        try:
+            profiles = tomllib.loads(profiles_path.read_text(encoding="utf-8"))
+        except tomllib.TOMLDecodeError as exc:
+            raise PresetError(f"profiles.toml is not valid TOML: {exc}") from exc
+    raw_harnesses = profiles.get("harnesses", {})
+    if not isinstance(raw_harnesses, dict):
+        raise PresetError("profiles.toml: [harnesses] must be a table")
+
+    service_plan = apply_preset(config_dir, preset, values, service_id)
+    if harness.id in raw_harnesses:
+        return AgentApplyResult(service_plan, harness, harness_added=False)
+
+    table: dict[str, Any] = {"display_name": harness.display_name, "services": list(harness.services)}
+    if harness.open_service:
+        table["open_service"] = harness.open_service
+    if not harness.uses_local_model:
+        table["uses_local_model"] = False
+
+    def validate(candidate: Path) -> None:
+        try:
+            load_harnesses(candidate, load_services(config_dir / "services.toml"))
+        except ConfigError as exc:
+            raise PresetError(f"Preset '{preset.id}' would make profiles.toml invalid: {exc}") from exc
+
+    append_toml_table(
+        profiles_path,
+        ("harnesses", harness.id),
+        table,
+        comment=f"Added by AI Control Centre from the {preset.display_name} preset (version {preset.version}).",
+        validate=validate,
+    )
+    return AgentApplyResult(service_plan, harness, harness_added=True)

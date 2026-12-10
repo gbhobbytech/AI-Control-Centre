@@ -1,0 +1,44 @@
+# OpenCode agent preset.
+#
+# OpenCode runs in a terminal window. It manages its own model or provider,
+# which you set up inside OpenCode itself. AI Control Centre does not start a
+# local model for it and never handles cloud access or API keys.
+#
+# {preset.NAME} values are filled in when the preset is applied.
+
+[preset]
+id = "opencode"
+display_name = "OpenCode"
+description = "OpenCode terminal agent that manages its own model or provider."
+version = 1
+service_id = "opencode"
+
+[preset.variables.executable]
+description = "Path to the opencode program"
+kind = "path"
+
+[preset.variables.workspace]
+description = "Folder OpenCode starts in"
+kind = "path"
+
+[agent]
+launch = "terminal"
+uses_local_model = false
+summary = "A coding agent that opens in a terminal window and uses the model or provider you set up inside it."
+executable_names = ["opencode"]
+search_paths = ["~/.opencode/bin", "~/.local/bin"]
+install_command = "npm install -g @opencode/cli"
+install_hint = "Install this once yourself. AI Control Centre never downloads software. See opencode.ai for other install methods. Connect a model inside OpenCode with /connect."
+warnings = [
+  "OpenCode can run commands and change files in the folder it starts in. Choose that folder carefully.",
+  "If you connect OpenCode to an online service, that is configured and billed inside OpenCode, not by AI Control Centre.",
+]
+
+[service]
+display_name = "OpenCode"
+type = "terminal"
+executable = "{preset.executable}"
+cwd = "{preset.workspace}"
+args = []
+stop_timeout = 10
+gpu = false

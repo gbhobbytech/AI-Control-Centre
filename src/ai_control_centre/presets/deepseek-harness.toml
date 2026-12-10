@@ -1,0 +1,76 @@
+# DeepSeek Harness agent preset (experimental).
+#
+# A web-based agent that talks to the local llama.cpp server. It opens in the
+# browser once it is ready. Control Centre-managed operation has so far been
+# tested only by hand; see examples/deepseek-harness/README.md.
+#
+# {preset.NAME} values are filled in when the preset is applied. Provider
+# settings and credentials belong inside DeepSeek Harness, never here.
+
+[preset]
+id = "deepseek-harness"
+display_name = "DeepSeek Harness"
+description = "DeepSeek Harness web agent using the local model."
+version = 1
+service_id = "deepseek_harness"
+
+[preset.variables.executable]
+description = "Path to the dsh program"
+kind = "path"
+
+[preset.variables.workspace]
+description = "Folder the agent is allowed to work in"
+kind = "path"
+
+[preset.variables.node_bin_dir]
+description = "Folder that contains node (dsh needs it on its PATH)"
+kind = "path"
+default = "/usr/local/bin"
+
+[preset.variables.port]
+description = "Port the agent's web page listens on"
+kind = "port"
+default = "3080"
+
+[preset.variables.llm_service]
+description = "Service id of the local llama.cpp server"
+default = "llama"
+
+[agent]
+launch = "browser"
+uses_local_model = true
+summary = "A web agent that works in a folder you choose, using your local model."
+executable_names = ["dsh"]
+search_paths = ["~/ai/apps/deepseek-harness/node_modules/.bin"]
+install_command = "npm install --prefix ~/ai/apps/deepseek-harness --save-exact @deepseek-ai/dsh@0.2.0-rc.2"
+install_hint = "Install this once yourself. AI Control Centre never downloads software. Keep the pinned version: DeepSeek Harness is a developer preview. It needs Node 22 or newer."
+warnings = [
+  "DeepSeek Harness has powerful shell and file tools and is not a sandbox. Use a dedicated folder with nothing sensitive in it.",
+  "Its web page is protected by a token that appears in the service log. Do not share that address.",
+  "Changing the model in AI Control Centre does not change the model chosen inside DeepSeek Harness.",
+]
+
+[service]
+display_name = "DeepSeek Harness"
+type = "process"
+executable = "{preset.executable}"
+cwd = "{preset.workspace}"
+args = ["web", "--no-open", "--host", "127.0.0.1", "--port", "{preset.port}"]
+open_url = "http://127.0.0.1:{preset.port}"
+dependencies = ["{preset.llm_service}"]
+stop_timeout = 10
+log_max_bytes = 2000000
+gpu = false
+
+# A desktop launcher may not have the user's Node folder on its PATH.
+[service.environment]
+PATH = "{preset.node_bin_dir}:/usr/local/bin:/usr/bin:/bin"
+
+# The unauthenticated page answers HTTP 401 while it waits for a token. That
+# still means the web server is up, so 401 is the expected "ready" reply.
+[service.health]
+url = "http://127.0.0.1:{preset.port}/"
+expected_status = 401
+retry_interval = 1.0
+startup_timeout = 60.0
+request_timeout = 2.0
