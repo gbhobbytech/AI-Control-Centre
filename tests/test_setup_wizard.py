@@ -479,3 +479,91 @@ def test_choosing_the_folder_that_contains_comfyui_uses_it(tmp_path: Path):
     assert chosen.notes[0] == f"Using {home / 'ComfyUI'}, found inside the folder you chose."
     # A Python chosen explicitly is never second-guessed.
     assert not session.choose_comfyui_path(home, home / "ComfyUI/main.py").usable
+
+
+# --- Adding an agent (Add an Agent) ------------------------------------------------
+
+
+def _opencode_session(tmp_path: Path):
+    """A wizard session for Agent only, with OpenCode installed in the fake home."""
+    from ai_control_centre.agent_flow import AddAgentSession
+
+    config_dir, home, _ = _fresh_install(tmp_path, models=("qwen4b",))
+    _install_llama(home)
+    _program(home / ".opencode/bin/opencode")
+    (home / "work").mkdir()
+    session = _session(config_dir, home)
+    _only(session, "agent")
+    flow = AddAgentSession(session.config.services, session.draft.harnesses, home=home, path_env="")
+    flow.select("opencode")
+    flow.workspace = str(home / "work")
+    return session, flow, config_dir
+
+
+def test_a_new_agent_is_chosen_for_agent_but_nothing_is_saved_yet(tmp_path: Path):
+    session, flow, config_dir = _opencode_session(tmp_path)
+    before = _digests(config_dir)
+
+    session.add_agent(flow.build())
+
+    assert session.draft.agent_harness == "opencode"
+    assert session.draft.harnesses["opencode"].uses_local_model is False
+    assert _digests(config_dir) == before
+    # The agent's service is not in services.toml yet, but the wizard must not call it missing.
+    assert not any("missing service" in issue.message for issue in session.issues())
+    # An agent that brings its own model needs no model chosen or tuned for Agent.
+    assert session.selected_models() == []
+    assert not any(issue.step in (STEP_MODELS, STEP_LAUNCH) for issue in session.issues())
+
+
+def test_saving_the_wizard_writes_the_new_agent(tmp_path: Path):
+    session, flow, config_dir = _opencode_session(tmp_path)
+    session.add_agent(flow.build())
+
+    assert session.issues() == []
+    session.apply()
+
+    config = load_app_config(config_dir)
+    assert "opencode" in config.services
+    assert config.harnesses["opencode"].uses_local_model is False
+    assert config.profiles["agent"].harness == "opencode"
+    assert config.settings.environments["agent"] is True
+
+
+def test_an_agent_removed_before_saving_is_not_written(tmp_path: Path):
+    session, flow, config_dir = _opencode_session(tmp_path)
+    session.add_agent(flow.build())
+    del session.draft.harnesses["opencode"]
+    session.draft.agent_harness = None
+    session.draft.environments["agent"] = False
+    session.draft.environments["image"] = False
+    _only(session, "chat")
+    session.scan_models(session.draft.model_roots)
+    session.draft.task_models["chat"] = "qwen4b"
+    _tune(session, "qwen4b")
+
+    session.apply()
+
+    assert "opencode" not in load_app_config(config_dir).services
+
+
+def test_adding_the_same_agent_twice_keeps_one(tmp_path: Path):
+    session, flow, _ = _opencode_session(tmp_path)
+    session.add_agent(flow.build())
+    session.add_agent(flow.build())
+    assert [a.service_id for a in session.draft.pending_agents] == ["opencode"]
+
+
+def test_an_agent_that_is_already_set_up_can_be_chosen_without_saving_a_service(tmp_path: Path):
+    session, flow, config_dir = _opencode_session(tmp_path)
+    session.add_agent(flow.build())
+    session.apply()
+
+    again = _session(config_dir, session.home)
+    _only(again, "agent")
+    from ai_control_centre.agent_flow import AddAgentSession
+
+    choices = AddAgentSession(again.config.services, again.draft.harnesses, home=again.home, path_env="")
+    assert choices.choice("opencode").state == "configured"
+    again.use_harness(choices.configured_harness("opencode"))
+    assert again.draft.agent_harness == "opencode" and again.draft.pending_agents == []

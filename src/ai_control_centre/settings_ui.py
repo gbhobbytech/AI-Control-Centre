@@ -6,6 +6,8 @@ from tkinter import colorchooser, filedialog, messagebox, ttk
 
 from dataclasses import replace as dc_replace
 
+from .agent_flow import PendingAgent, apply_pending_agents
+from .agent_ui import AddAgentDialog
 from .config import AppConfig, load_app_config
 from .discovery import COMFYUI, LLAMA_CPP, Installation
 from .domain import HarnessConfig, TASK_IDS
@@ -51,6 +53,8 @@ class _PreferenceState:
             and getattr(config.services[sid], "uses_model", False)
         )
         self.harnesses = dict(config.harnesses)
+        # Agents added with "Add an Agent"; their services are written on save.
+        self.pending_agents: list[PendingAgent] = []
         prompt = config.settings.prompt_workshop
         self.prompt_enabled = prompt.enabled
         self.prompt_model = prompt.preferred_model
@@ -69,6 +73,9 @@ class _PreferenceState:
         self.models = rescan_models(self.config_dir, roots)
 
     def save(self) -> None:
+        apply_pending_agents(
+            self.config_dir, [a for a in self.pending_agents if a.harness.id in self.harnesses]
+        )
         save_preferences(
             self.config_dir,
             model_roots=tuple(self.roots),
@@ -249,7 +256,7 @@ class CustomHarnessDialog(tk.Toplevel):
         if not self.services:
             ttk.Label(
                 services_frame,
-                text="No suitable configured services are available. Configure an agent runtime service first, then scan again.",
+                text="No suitable services are set up yet. Use Add an Agent to set one up first.",
                 style="Muted.TLabel",
                 wraplength=600,
             ).pack(anchor="w", pady=10)
@@ -482,7 +489,7 @@ class SettingsWindow(tk.Toplevel):
         ttk.Label(parent, text="Agent Harnesses", font=("TkDefaultFont", 11, "bold")).grid(row=0, column=0, sticky="w")
         ttk.Label(
             parent,
-            text="Scan configured services for recognised agent runtimes, or build a custom harness from services already known to AI Control Centre.",
+            text="Add an agent that is installed on this computer, or group services you have already set up. Changes are saved when you save Settings.",
             style="Muted.TLabel",
             wraplength=720,
         ).grid(row=1, column=0, sticky="w", pady=(4, 10))
@@ -490,8 +497,9 @@ class SettingsWindow(tk.Toplevel):
         self.harness_list.grid(row=2, column=0, sticky="nsew")
         controls = ttk.Frame(parent)
         controls.grid(row=3, column=0, sticky="ew", pady=10)
-        ttk.Button(controls, text="Scan for Harnesses", command=self._scan_harnesses).pack(side="left")
-        ttk.Button(controls, text="Add Custom Harness", command=self._add_custom_harness).pack(side="left", padx=8)
+        ttk.Button(controls, text="Add an Agent…", style="Primary.TButton", command=self._add_agent).pack(side="left")
+        ttk.Button(controls, text="Scan Existing Services", command=self._scan_harnesses).pack(side="left", padx=8)
+        ttk.Button(controls, text="Group Services…", command=self._add_custom_harness).pack(side="left")
         ttk.Button(controls, text="Edit", command=self._edit_selected_harness).pack(side="left")
         ttk.Button(controls, text="Remove", command=self._remove_selected_harness).pack(side="left", padx=8)
         self._refresh_harness_list()
@@ -535,6 +543,32 @@ class SettingsWindow(tk.Toplevel):
 
     def _add_custom_harness(self) -> None:
         CustomHarnessDialog(self, self.state_data.config, self.state_data.harnesses, self._store_harness)
+
+    def _add_agent(self) -> None:
+        state = self.state_data
+        AddAgentDialog(
+            self, state.config.services, state.harnesses, state.pending_agents,
+            on_added=self._store_pending_agent, on_use_existing=self._use_harness,
+            prompt_service=state.config.settings.prompt_workshop.service,
+        )
+
+    def _choose_harness(self, harness: HarnessConfig) -> None:
+        """Offer the harness and select it for the Agent task."""
+        state = self.state_data
+        state.harnesses[harness.id] = harness
+        state.agent_harness = harness.id
+        self._refresh_harness_list()
+        if self.harness_menu is not None:
+            self.harness_menu.set_harnesses(state.harnesses, harness.id, allow_none=True)
+
+    def _use_harness(self, harness: HarnessConfig) -> None:
+        self._choose_harness(harness)
+
+    def _store_pending_agent(self, agent: PendingAgent) -> None:
+        state = self.state_data
+        state.pending_agents = [a for a in state.pending_agents if a.service_id != agent.service_id]
+        state.pending_agents.append(agent)
+        self._choose_harness(agent.harness)
 
     def _selected_harness_id(self) -> str | None:
         if not hasattr(self, "harness_list"):
@@ -1411,8 +1445,9 @@ class SetupWizard(tk.Toplevel):
             self.harness_menu.listbox.bind("<<ListboxSelect>>", lambda _event: self._update_agent_model_state())
             actions = ttk.Frame(body)
             actions.grid(row=row + 2, column=1, columnspan=2, sticky="w", pady=4)
-            ttk.Button(actions, text="Scan for Harnesses", command=self._scan_harnesses).pack(side="left")
-            ttk.Button(actions, text="Add Custom Harness", command=self._add_custom_harness).pack(side="left", padx=8)
+            ttk.Button(actions, text="Add an Agent…", style="Primary.TButton", command=self._add_agent).pack(side="left")
+            ttk.Button(actions, text="Scan Existing Services", command=self._scan_harnesses).pack(side="left", padx=8)
+            ttk.Button(actions, text="Group Services…", command=self._add_custom_harness).pack(side="left")
             ttk.Label(body, text="The harness supplies the agent runtime and interface. Unless it manages its own model, Agent uses the model chosen above.", style="Muted.TLabel", wraplength=650).grid(row=row + 3, column=0, columnspan=3, sticky="w", pady=(6, 0))
         self._update_agent_model_state()
 
@@ -1472,6 +1507,19 @@ class SetupWizard(tk.Toplevel):
     def _add_custom_harness(self) -> None:
         self._collect_models()
         CustomHarnessDialog(self, self.session.config, self.session.draft.harnesses, self._store_harness)
+
+    def _add_agent(self) -> None:
+        self._collect_models()
+        draft = self.session.draft
+        AddAgentDialog(
+            self, self.session.config.services, draft.harnesses, draft.pending_agents,
+            on_added=self._store_pending_agent, on_use_existing=self._store_harness,
+            prompt_service=self.session.config.settings.prompt_workshop.service,
+        )
+
+    def _store_pending_agent(self, agent: PendingAgent) -> None:
+        self.session.add_agent(agent)
+        self._show("models")
 
     def _page_launch(self, p) -> None:
         p.columnconfigure(0, weight=1)

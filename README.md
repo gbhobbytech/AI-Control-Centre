@@ -135,6 +135,8 @@ Agent is configured as **model + harness**.
 
 A harness can combine one or more services with the interface that should open when the environment is ready. This keeps the Agent task independent of any single automation runtime.
 
+To add an agent, open **Preferences > Settings > Agent Harnesses** (or the Models step of the Setup Wizard) and choose **Add an Agent…**. Agents installed on this computer are listed first, with install instructions for the others. AI Control Centre never downloads or installs software for you. Choose the folder the agent should work in, press **Try it now** to see whether it works, then add it. Choose **Something else…** for any other program that runs on this computer.
+
 By default Agent also starts your local llama.cpp model. For a harness that manages its own model or provider, untick **This agent uses the local model** when adding it (or set `uses_local_model = false` on the harness in `profiles.toml`). AI Control Centre then starts only the harness's own services. Cloud access and API keys are configured inside the agent itself, never here.
 
 ## Configuration

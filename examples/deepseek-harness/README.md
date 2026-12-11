@@ -1,5 +1,7 @@
 # DeepSeek Harness integration (experimental)
 
+> **Easier route:** DeepSeek Harness is now a built-in agent. After installing it (step 1 below), use **Add an Agent…** in Settings or the Setup Wizard instead of editing the TOML files by hand. The manual steps below still work and remain the reference for what the preset does.
+
 This opt-in integration preserves Computer DMZ as the existing default. Orson
 successfully tested DeepSeek Harness 0.2.0-rc.2 with a local llama.cpp provider
 and verified a Python file on disk. **Control Centre-managed operation is not

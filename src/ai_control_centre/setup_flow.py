@@ -19,9 +19,10 @@ import os
 import shutil
 import tempfile
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
+from .agent_flow import PendingAgent, apply_pending_agents
 from .config import AppConfig, ConfigError, load_app_config, load_models
 from .discovery import (
     COMFYUI,
@@ -115,6 +116,8 @@ class SetupDraft:
     # Offer accepted by default: give llama.cpp and ComfyUI a shared GPU
     # conflict group when an existing configuration lacks one.
     add_gpu_conflict_group: bool = True
+    # Agents added in the wizard. Their services are written on Save & Finish.
+    pending_agents: list[PendingAgent] = field(default_factory=list)
 
     @property
     def needs_llama(self) -> bool:
@@ -305,6 +308,23 @@ class SetupSession:
 
     # --- Editing ---------------------------------------------------------------
 
+    def add_agent(self, agent: PendingAgent) -> None:
+        """Offer a new agent and choose it for the Agent task. Nothing is saved yet."""
+        draft = self.draft
+        draft.pending_agents = [a for a in draft.pending_agents if a.service_id != agent.service_id]
+        draft.pending_agents.append(agent)
+        draft.harnesses[agent.harness.id] = agent.harness
+        draft.agent_harness = agent.harness.id
+
+    def use_harness(self, harness: HarnessConfig) -> None:
+        """Choose an agent that is already set up for the Agent task."""
+        self.draft.harnesses.setdefault(harness.id, harness)
+        self.draft.agent_harness = harness.id
+
+    def pending_agents_to_save(self) -> list[PendingAgent]:
+        """Pending agents whose harness is still offered (one that was removed is dropped)."""
+        return [a for a in self.draft.pending_agents if a.harness.id in self.draft.harnesses]
+
     def rediscover(self) -> DiscoveryReport:
         self.report = discover_installations(self.config.services, home=self.home, path_env=self.path_env)
         return self.report
@@ -484,7 +504,8 @@ class SetupSession:
             elif harness_id not in draft.harnesses:
                 issues.append(Issue(STEP_MODELS, f"Agent harness '{harness_id}' is not configured.", ("agent",)))
             else:
-                missing = [sid for sid in draft.harnesses[harness_id].services if sid not in self.config.services]
+                known = set(self.config.services) | {a.service_id for a in draft.pending_agents}
+                missing = [sid for sid in draft.harnesses[harness_id].services if sid not in known]
                 if missing:
                     issues.append(Issue(STEP_MODELS, "Agent harness has missing service(s): " + ", ".join(missing), ("agent",)))
         return issues
@@ -733,6 +754,8 @@ class SetupSession:
         if draft.add_gpu_conflict_group:
             for service_id in self.gpu_conflict_gaps():
                 add_service_conflict_group(staging, service_id, GPU_CONFLICT_GROUP)
+
+        apply_pending_agents(staging, self.pending_agents_to_save())
 
         existing = {
             task: config.profiles[task].default_model if task in config.profiles else None
