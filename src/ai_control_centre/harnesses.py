@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 
-from .domain import HarnessConfig, ProcessServiceConfig, ServiceConfig
+from .domain import HarnessConfig, ProcessServiceConfig, ServiceConfig, TerminalServiceConfig
 
 _AGENT_HINTS = (
     "agent",
@@ -20,6 +20,49 @@ _AGENT_HINTS = (
     "deepseek",
     "dsh",
 )
+
+
+_LAUNCH_PHRASES = {
+    "browser": "opens in your web browser",
+    "terminal": "opens in a terminal window",
+    "background": "runs in the background",
+}
+_LAUNCH_ORDER = ("browser", "terminal", "background")
+
+
+def harness_summary(
+    harness: HarnessConfig,
+    services: Mapping[str, ServiceConfig],
+    pending_launch: Mapping[str, str] | None = None,
+) -> str:
+    """One plain sentence about an agent, for lists: how it opens and which model it uses.
+
+    ``pending_launch`` maps the service ids of agents that have been added but
+    not saved yet to their launch style ("browser", "terminal", "background").
+    """
+    pending_launch = pending_launch or {}
+    missing = [sid for sid in harness.services if sid not in services and sid not in pending_launch]
+    parts: list[str] = []
+    if missing:
+        parts.append("not set up yet (" + ", ".join(missing) + " missing)")
+    else:
+        launches: set[str] = set()
+        for sid in harness.services:
+            service = services.get(sid)
+            if service is None:
+                launches.add(pending_launch[sid])
+            elif isinstance(service, TerminalServiceConfig):
+                launches.add("terminal")
+            elif sid == harness.open_service and service.open_url:
+                launches.add("browser")
+            else:
+                launches.add("background")
+        parts.append(_LAUNCH_PHRASES[next(kind for kind in _LAUNCH_ORDER if kind in launches)])
+    parts.append("uses your local model" if harness.uses_local_model else "uses its own model")
+    text = ", ".join(parts)
+    if any(sid in pending_launch for sid in harness.services):
+        text += " (not saved yet)"
+    return text
 
 
 def _slug(text: str) -> str:

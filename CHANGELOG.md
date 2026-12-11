@@ -15,6 +15,8 @@ This file is intentionally concise. Detailed implementation history remains avai
 - Added **Add an Agent** to Setup and Settings. It lists agents found on this computer, asks only for the folder the agent should work in, tries the agent once and says in plain words whether it works, then adds it. Choosing an agent that is already set up is one click. "Something else" adds any other program by asking how it should open (terminal window, web browser or background) and which model it uses; for a web tool the try finds its address and login behaviour automatically. Nothing is saved until Setup or Settings is saved.
 - Tokens that appear in an agent's log are hidden before anything is shown.
 - Added **open with login address**. A web agent that prints a login token when it starts (DeepSeek Harness) can opt in with `open_url_from_log = true`; Open then finds that address in the current run's log and opens it, so there is no need to dig it out of the log. The address is used once and is never saved, shown or exported. The Logs window and `ai-control-centre logs` hide it for these services. An address from an earlier run is never used.
+- The agent lists in Setup and Settings now describe each agent in plain words (for example "OpenCode - opens in a terminal window, uses its own model") instead of showing internal ids, and mark agents that are not saved yet.
+- Removing an agent now explains what will happen: whether it is the agent currently chosen for Agent (which then becomes unavailable), whether it was never saved, and that its program is not uninstalled.
 - Renamed the old agent buttons to "Scan Existing Services" and "Group Services…" (the old Scan and Custom Harness behaviour is unchanged).
 
 ## 1.1.1

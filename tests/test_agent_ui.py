@@ -262,3 +262,97 @@ def test_setup_wizard_offers_the_new_buttons_and_stages_the_agent(root, home, tm
     assert not any("missing" in issue.message for issue in wizard.session.issues())
     assert "opencode" not in (config_dir / "services.toml").read_text(encoding="utf-8")  # nothing saved yet
     wizard.destroy()
+
+
+# --- Polish: friendly lists and a clear warning before removing an agent --------------------
+
+
+def _settings_with_new_agent(root, home, tmp_path):
+    from ai_control_centre import settings_ui
+
+    config_dir = _reference_config(tmp_path)
+    config = load_app_config(config_dir)
+    window = settings_ui.SettingsWindow(root, config_dir, config, lambda: None)
+    window.update()
+    window._store_pending_agent(_pending(home, config))
+    window.update()
+    return window
+
+
+def _select_agent(window, harness_id: str) -> None:
+    window.harness_list.selection_clear(0, "end")
+    window.harness_list.selection_set(window._harness_ids.index(harness_id))
+
+
+def test_settings_describes_each_agent_in_plain_words(root, home, tmp_path):
+    window = _settings_with_new_agent(root, home, tmp_path)
+    labels = {hid: window.harness_list.get(i) for i, hid in enumerate(window._harness_ids)}
+    assert labels["opencode"] == "OpenCode  -  opens in a terminal window, uses its own model (not saved yet)"
+    assert labels["computer_dmz"].startswith("Computer DMZ  -  opens in your web browser")
+    assert "[" not in labels["opencode"]  # no raw ids
+    window.destroy()
+
+
+def test_the_wizard_describes_each_agent_in_plain_words(root, home, tmp_path):
+    from ai_control_centre import settings_ui
+
+    config_dir = _reference_config(tmp_path)
+    config = load_app_config(config_dir)
+    wizard = settings_ui.SetupWizard(root, config_dir, config, lambda: None, start_page="models")
+    wizard.update()
+    wizard._store_pending_agent(_pending(home, config))
+    wizard.update()
+    rows = [wizard.harness_menu.listbox.get(i) for i in range(wizard.harness_menu.listbox.size())]
+    assert "OpenCode  -  opens in a terminal window, uses its own model (not saved yet)" in rows
+    assert wizard.harness_menu.selected_id() == "opencode"
+    wizard.destroy()
+
+
+def _ask(monkeypatch, answer: bool) -> list[str]:
+    from tkinter import messagebox
+
+    shown: list[str] = []
+
+    def fake(title, message, **kwargs):
+        shown.append(message)
+        return answer
+
+    monkeypatch.setattr(messagebox, "askyesno", fake)
+    return shown
+
+
+def test_removing_the_chosen_agent_warns_that_agent_will_be_unavailable(root, home, tmp_path, monkeypatch):
+    window = _settings_with_new_agent(root, home, tmp_path)
+    shown = _ask(monkeypatch, False)
+    _select_agent(window, "opencode")  # it is the one chosen for Agent
+    window._remove_selected_harness()
+    assert "currently chosen for Agent" in shown[0]
+    assert "has not been saved yet" in shown[0]
+    assert "opencode" in window.state_data.harnesses  # declining keeps it
+    window.destroy()
+
+
+def test_removing_an_agent_that_is_not_chosen_does_not_warn_about_agent(root, home, tmp_path, monkeypatch):
+    window = _settings_with_new_agent(root, home, tmp_path)
+    shown = _ask(monkeypatch, True)
+    _select_agent(window, "computer_dmz")  # saved, and not the chosen one
+    window._remove_selected_harness()
+    assert "currently chosen for Agent" not in shown[0]
+    assert "not uninstalled" in shown[0]
+    assert "computer_dmz" not in window.state_data.harnesses
+    assert window.harness_menu.selected_id() == "opencode"  # the choice is untouched
+    window.destroy()
+
+
+def test_removing_the_chosen_agent_clears_the_choice(root, home, tmp_path, monkeypatch):
+    window = _settings_with_new_agent(root, home, tmp_path)
+    _ask(monkeypatch, True)
+    _select_agent(window, "opencode")
+    window._remove_selected_harness()
+    window.update()
+    assert "opencode" not in window.state_data.harnesses
+    assert window.harness_menu.selected_id() is None
+    # A removed, unsaved agent is never written.
+    window.state_data.save()
+    assert "opencode" not in load_app_config(window.config_dir).services
+    window.destroy()

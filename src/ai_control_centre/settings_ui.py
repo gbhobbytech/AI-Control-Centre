@@ -11,7 +11,7 @@ from .agent_ui import AddAgentDialog
 from .config import AppConfig, load_app_config
 from .discovery import COMFYUI, LLAMA_CPP, Installation
 from .domain import HarnessConfig, TASK_IDS
-from .harnesses import available_custom_harness_services, discover_agent_harnesses
+from .harnesses import available_custom_harness_services, discover_agent_harnesses, harness_summary
 from .models import model_total_size_bytes
 from .monitoring import create_gpu_monitor
 from .preferences import rescan_models, save_preferences, save_appearance
@@ -509,10 +509,11 @@ class SettingsWindow(tk.Toplevel):
             return
         self.harness_list.delete(0, "end")
         self._harness_ids = []
-        for harness_id, harness in self.state_data.harnesses.items():
-            services = ", ".join(harness.services)
-            label = f"{harness.display_name}  [{harness_id}]  -  {services}"
-            self.harness_list.insert("end", label)
+        state = self.state_data
+        pending = {a.service_id: a.preset.agent.launch for a in state.pending_agents if a.preset.agent}
+        for harness_id, harness in state.harnesses.items():
+            summary = harness_summary(harness, state.config.services, pending)
+            self.harness_list.insert("end", f"{harness.display_name}  -  {summary}")
             self._harness_ids.append(harness_id)
         if self._harness_ids:
             self.harness_list.selection_set(0)
@@ -593,7 +594,19 @@ class SettingsWindow(tk.Toplevel):
         if harness_id is None:
             return
         harness = self.state_data.harnesses[harness_id]
-        if not messagebox.askyesno("Remove Harness", f"Remove '{harness.display_name}' from AI Control Centre configuration?", parent=self):
+        active = self.harness_menu.selected_id() if self.harness_menu is not None else self.state_data.agent_harness
+        unsaved = any(a.harness.id == harness_id for a in self.state_data.pending_agents)
+        lines = [f"Remove '{harness.display_name}' from the list of agents?"]
+        if harness_id == active:
+            lines.append(
+                "It is the agent currently chosen for Agent, so Agent will be unavailable "
+                "until you choose another."
+            )
+        if unsaved:
+            lines.append("It has not been saved yet, so removing it simply discards it.")
+        else:
+            lines.append("Its program is not uninstalled and its service stays in your configuration.")
+        if not messagebox.askyesno("Remove Agent", "\n\n".join(lines), parent=self):
             return
         self.state_data.harnesses.pop(harness_id, None)
         if self.state_data.agent_harness == harness_id:
@@ -1028,8 +1041,12 @@ class ChoiceList(ttk.Frame):
         items += [(model_id, _model_label(model)) for model_id, model in models.items() if model.complete]
         self._fill(items, selected_id, "No complete models found - check the model folders above.")
 
-    def set_harnesses(self, harnesses, selected_id: str | None) -> None:
-        items = [(harness_id, harness.display_name) for harness_id, harness in harnesses.items()]
+    def set_harnesses(self, harnesses, selected_id: str | None, summaries=None) -> None:
+        summaries = summaries or {}
+        items = [
+            (harness_id, f"{harness.display_name}  -  {summaries[harness_id]}" if harness_id in summaries else harness.display_name)
+            for harness_id, harness in harnesses.items()
+        ]
         self._fill(items, selected_id, "No harness configured - scan or add one below.")
 
     def set_enabled(self, enabled: bool) -> None:
@@ -1441,7 +1458,11 @@ class SetupWizard(tk.Toplevel):
             ttk.Label(body, text="Agent harness").grid(row=row + 1, column=0, sticky="nw", pady=6, padx=(0, 12))
             self.harness_menu = ChoiceList(body)
             self.harness_menu.grid(row=row + 1, column=1, columnspan=2, sticky="ew", pady=6)
-            self.harness_menu.set_harnesses(draft.harnesses, draft.agent_harness)
+            pending = {a.service_id: a.preset.agent.launch for a in draft.pending_agents if a.preset.agent}
+            summaries = {
+                hid: harness_summary(h, self.session.config.services, pending) for hid, h in draft.harnesses.items()
+            }
+            self.harness_menu.set_harnesses(draft.harnesses, draft.agent_harness, summaries)
             self.harness_menu.listbox.bind("<<ListboxSelect>>", lambda _event: self._update_agent_model_state())
             actions = ttk.Frame(body)
             actions.grid(row=row + 2, column=1, columnspan=2, sticky="w", pady=4)
