@@ -51,12 +51,14 @@ prove that the model provider, browser session or agent tools work. Another
 process could occupy the same port. Control Centre's process ownership rules
 must remain in force.
 
-The web interface issues an authentication token in its startup URL.
-`open_url = http://127.0.0.1:3080` does **not** automatically include that
-token. After starting it through Control Centre, check the service log for
-its printed token-bearing URL and open that locally. Do not publish the URL,
-copy it into repository files or make it part of diagnostic exports. A proper
-secure 'Open' action needs separate implementation and validation.
+The web interface issues an authentication token in its startup URL. The
+service is configured with `open_url_from_log = true`, so **Open** (and the
+automatic open after start) finds that token address in the service's log and
+opens it for you. The address is used once to open the browser; it is never
+saved to configuration, shown in status text or included in exports, and the
+Logs window and `ai-control-centre logs` hide it. If the agent has not printed
+an address yet, the plain page opens and a message says so: wait a moment and
+choose Open again. Only a local address on the service's own port is ever used.
 
 ## Known limitations
 

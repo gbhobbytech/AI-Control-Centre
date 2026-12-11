@@ -28,6 +28,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .domain import ProcessServiceConfig, ServiceState, TerminalServiceConfig
+from .login_link import redact
 from .process_service import ProcessService
 from .runtime import RuntimeStore
 from .terminal_service import TerminalService
@@ -37,10 +38,6 @@ LOG_LINES_SHOWN = 12
 _LOCAL_URL = re.compile(
     r"https?://(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\]):(\d{2,5})(?:/[^\s\"'<>)\]]*)?"
 )
-_ANY_URL = re.compile(r"https?://[^\s\"'<>)\]]+")
-# name=value / name: value for anything that looks like a credential (api_key, auth-token, ...)
-_SECRET_PAIR = re.compile(r"(?i)([\w-]*(?:token|key|secret|password|passwd))(\s*[=:]\s*)(\S+)")
-_BEARER = re.compile(r"(?i)\b(bearer\s+)(\S+)")
 
 
 @dataclass(frozen=True)
@@ -66,20 +63,6 @@ def detect_addresses(lines: Iterable[str]) -> list[str]:
             if address not in found:
                 found.append(address)
     return found
-
-
-def redact(line: str) -> str:
-    """Hide anything in a log line that could be a login token."""
-
-    def shorten(match: re.Match[str]) -> str:
-        parts = urlsplit(match.group(0))
-        if parts.path in ("", "/") and not parts.query and not parts.fragment:
-            return match.group(0)
-        return f"{parts.scheme}://{parts.netloc}/…"
-
-    line = _ANY_URL.sub(shorten, line)
-    line = _SECRET_PAIR.sub(lambda m: f"{m.group(1)}{m.group(2)}…", line)
-    return _BEARER.sub(lambda m: f"{m.group(1)}…", line)
 
 
 def probe_http(url: str, timeout: float = 2.0) -> int | None:

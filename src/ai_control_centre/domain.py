@@ -101,6 +101,9 @@ class ProcessServiceConfig(CommonServiceConfig):
     log_max_bytes: int = 2_000_000
     default_model: str | None = None
     model_defaults: Mapping[str, str] = field(default_factory=dict)
+    # The page needs a login token that the service prints when it starts;
+    # Open then uses that address (see login_link.py).
+    open_url_from_log: bool = False
 
     @property
     def command(self) -> Sequence[str]:

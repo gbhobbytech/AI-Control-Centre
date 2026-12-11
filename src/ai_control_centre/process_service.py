@@ -5,10 +5,12 @@ import signal
 import subprocess
 import time
 import webbrowser
+from datetime import datetime
 from dataclasses import replace
 from pathlib import Path
 
 from .domain import ProcessServiceConfig, ServiceState
+from .login_link import find_login_url, lines_since_last_start, start_marker
 from .health import HealthResult, check_http, port_accepts_connections, url_endpoint, wait_until_ready
 from .runtime import (
     ProcessRecord,
@@ -37,6 +39,8 @@ class ProcessService:
         self.model_id = model_id
         self.launch_mode = launch_mode
         self.log_dir.mkdir(parents=True, exist_ok=True)
+        # Set by open(): a short explanation when the login address could not be used.
+        self.last_open_note: str | None = None
 
     @property
     def id(self) -> str:
@@ -151,6 +155,11 @@ class ProcessService:
 
         log_handle = self.log_path.open("ab", buffering=0)
         try:
+            if self.config.open_url_from_log:
+                # Lets open() ignore a login address printed by an earlier run.
+                log_handle.write(
+                    start_marker(self.config.display_name, datetime.now().isoformat(timespec="seconds")).encode()
+                )
             process = subprocess.Popen(
                 list(self.config.command),
                 cwd=self.config.cwd,
@@ -285,6 +294,23 @@ class ProcessService:
         return content[-max(lines, 0) :]
 
     def open(self) -> bool:
+        self.last_open_note = None
         if not self.config.open_url:
             return False
-        return bool(webbrowser.open(self.config.open_url))
+        url = self.config.open_url
+        if self.config.open_url_from_log:
+            login = self._login_url()
+            if login is not None:
+                url = login  # used once, never stored or shown
+            else:
+                self.last_open_note = (
+                    f"{self.config.display_name} has not printed a login address yet, so its plain page was opened. "
+                    "If it asks you to sign in, wait a moment and choose Open again."
+                )
+        return bool(webbrowser.open(url))
+
+    def _login_url(self) -> str | None:
+        if not self.log_path.exists():
+            return None
+        lines = self.log_path.read_text(errors="replace").splitlines()
+        return find_login_url(lines_since_last_start(lines), self.config.open_url or "")

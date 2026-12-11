@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 from .config import ConfigError, load_app_config
+from .login_link import shown_log_lines
 from .manager import ServiceManager
 from .monitoring import create_gpu_monitor
 
@@ -271,7 +272,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "logs":
-            for line in manager.get(args.service).logs(args.lines):
+            opted_in = bool(getattr(config.services.get(args.service), "open_url_from_log", False))
+            for line in shown_log_lines(opted_in, manager.get(args.service).logs(args.lines)):
                 print(line)
             return 0
 

@@ -46,7 +46,7 @@ install_command = "npm install --prefix ~/ai/apps/deepseek-harness --save-exact 
 install_hint = "Install this once yourself. AI Control Centre never downloads software. Keep the pinned version: DeepSeek Harness is a developer preview. It needs Node 22 or newer."
 warnings = [
   "DeepSeek Harness has powerful shell and file tools and is not a sandbox. Use a dedicated folder with nothing sensitive in it.",
-  "Its web page is protected by a token that appears in the service log. Do not share that address.",
+  "Its web page needs a login token. Use Open on its row and AI Control Centre finds the login address for you. Never share that address.",
   "Changing the model in AI Control Centre does not change the model chosen inside DeepSeek Harness.",
 ]
 
@@ -57,6 +57,8 @@ executable = "{preset.executable}"
 cwd = "{preset.workspace}"
 args = ["web", "--no-open", "--host", "127.0.0.1", "--port", "{preset.port}"]
 open_url = "http://127.0.0.1:{preset.port}"
+# Its page needs a login token that it prints when it starts. Open finds it for you.
+open_url_from_log = true
 dependencies = ["{preset.llm_service}"]
 stop_timeout = 10
 log_max_bytes = 2000000

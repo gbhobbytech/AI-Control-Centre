@@ -402,8 +402,15 @@ def load_services(path: Path) -> dict[str, ServiceConfig]:
                     )
                 model_defaults[key] = str(value)
 
+            open_url_from_log = raw.get("open_url_from_log", False)
+            if not isinstance(open_url_from_log, bool):
+                raise ConfigError(f"service '{service_id}': open_url_from_log must be true or false")
+            if open_url_from_log and not common.get("open_url"):
+                raise ConfigError(f"service '{service_id}': open_url_from_log needs an open_url")
+
             process_kwargs = dict(
                 **common,
+                open_url_from_log=open_url_from_log,
                 executable=executable,
                 args=args,
                 cwd=cwd,

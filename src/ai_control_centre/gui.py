@@ -33,6 +33,7 @@ from .feedback import (
 from .domain import ProcessServiceConfig, ServiceState, TASK_IDS
 from .manager import ConflictError, ModelChangeError, ServiceManager, SwitchRequired
 from .harnesses import visible_service_ids
+from .login_link import shown_log_lines
 from .models import smallest_complete_model
 from .monitoring import GpuStatus, HostStatus, LinuxHostMonitor, create_gpu_monitor, describe_gpu_memory, settle_gpu_memory
 from .preferences import save_dismissed_attention, save_window_size
@@ -840,11 +841,19 @@ class ControlCentreWindow(tk.Tk):
             success_callback=lambda _results: self._set_active_task(None),
         )
 
+    def _opens_with_login_address(self, service_id: str) -> bool:
+        return bool(getattr(self.config_data.services.get(service_id), "open_url_from_log", False))
+
     def _open_service(self, service_id: str) -> None:
-        if not self.manager.get(service_id).open():
+        controller = self.manager.get(service_id)
+        if not controller.open():
             self.status_var.set(
                 f"No openable interface configured for {self.config_data.services[service_id].display_name}"
             )
+            return
+        note = getattr(controller, "last_open_note", None)
+        if note:
+            self.status_var.set(note)
 
     def _show_logs(self, service_id: str) -> None:
         try:
@@ -852,6 +861,7 @@ class ControlCentreWindow(tk.Tk):
         except Exception as exc:  # noqa: BLE001 - controlled UI boundary
             messagebox.showerror("Logs", str(exc), parent=self)
             return
+        lines = shown_log_lines(self._opens_with_login_address(service_id), lines)
         window = tk.Toplevel(self)
         window.title(
             f"{self.config_data.services[service_id].display_name} - Recent logs"
