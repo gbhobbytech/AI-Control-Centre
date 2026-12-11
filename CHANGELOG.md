@@ -11,6 +11,7 @@ This file is intentionally concise. Detailed implementation history remains avai
 - The custom harness dialog has a "This agent uses the local model" option.
 - AI Control Centre still does not manage cloud access, API keys or provider settings.
 - Added agent presets: a preset can now describe an agent tool (opens in a browser, in a terminal, or runs in the background; whether it uses the local model; how to find and install it) and add both its service and its Agent harness. DeepSeek Harness and OpenCode are included. Presets hold no provider settings or credentials.
+- Added agent discovery: `ai-control-centre discover` now also reports whether DeepSeek Harness and OpenCode are installed, ready to add, already set up or in need of attention, and shows how to install a missing one. It also checks that a runtime an agent needs, such as Node, is present. Discovery only reads files; it never runs or installs anything.
 
 ## 1.1.1
 

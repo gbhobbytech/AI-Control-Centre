@@ -95,7 +95,32 @@ def format_discovery(report, home: Path | None = None) -> list[str]:
     return lines
 
 
+def format_agent_discovery(agents, home: Path | None = None) -> list[str]:
+    from .discovery import portable_path
+
+    def show(path) -> str:
+        return portable_path(path, home) if path is not None else "-"
+
+    lines = ["Agents"]
+    for item in agents:
+        info = item.preset.agent
+        lines.append(f"  {item.preset.display_name}: {item.state}")
+        for install in item.installs:
+            marker = "*" if install.recommended else " "
+            state = "OK" if install.usable else "PROBLEM"
+            lines.append(f"   {marker} {show(install.path)}  [{state}, {install.source}]")
+            for problem in install.problems:
+                lines.append(f"       problem: {problem}")
+        if not item.installs and info is not None:
+            lines.append(f"      not found. To install: {info.install_command or info.install_hint}")
+            if info.install_command and info.install_hint:
+                lines.append(f"      {info.install_hint}")
+    lines.append("")
+    return lines
+
+
 def _discover(config_dir: Path) -> int:
+    from .agent_discovery import discover_agents
     from .discovery import discover_installations
 
     services = {}
@@ -104,6 +129,8 @@ def _discover(config_dir: Path) -> int:
     except (ConfigError, OSError, ValueError) as exc:
         print(f"Note: current configuration not loaded ({exc}); searching common locations only.\n")
     for line in format_discovery(discover_installations(services)):
+        print(line)
+    for line in format_agent_discovery(discover_agents(services)):
         print(line)
     return 0
 
@@ -170,7 +197,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser(
         "discover",
-        help="List llama.cpp and ComfyUI installations found on this machine (changes nothing)",
+        help="List llama.cpp, ComfyUI and agent tools found on this machine (changes nothing)",
     )
     sub.add_parser("stop-all", help="Stop launcher-owned services in reverse dependency order")
     sub.add_parser("gpu", help="Show current GPU status")
