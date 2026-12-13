@@ -4,6 +4,22 @@ Notable changes to AI Control Centre are recorded here.
 
 This file is intentionally concise. Detailed implementation history remains available in the Git commit log.
 
+## 1.3.0 (in development)
+
+- Optional task environments, including Image with ComfyUI, and a Setup Wizard rebuilt around them.
+- Agent onboarding: Add an Agent finds installed agent tools (OpenCode, DeepSeek Harness) and adds them.
+- Agent launch choice on the main window: **Harness only** or **Harness + local inference**, remembered per harness. Local inference can be started or stopped while the agent keeps running.
+- OpenCode support: detection, manual selection and a terminal preset. OpenCode's configuration and credentials are never touched; its background server is never stopped.
+- Several llama.cpp installations: discovered side by side and chosen per model; existing single-engine setups are unchanged.
+- GGUF discovery reads file headers: vision projectors, adapters and speculative-decoding heads are no longer offered as models (or as the lightest Prompt Helper model); projectors are paired with their model when certain and can be chosen by hand.
+- Model tuning: automatic GPU fitting as an alternative to fixed GPU layers, CPU thread counts, vision projector, inference engine and advanced arguments. Settings an older llama.cpp does not support are named before launch.
+- An externally started llama-server already serving the requested model is used as it is; a caution appears before starting GPU work while other programs hold the GPU memory.
+- Appearance is built on the shared Enlighten UI design system (vendored, pinned), adding a "system" appearance that follows the desktop.
+- Stopped services no longer linger as zombie processes.
+- Tests no longer depend on the developer's own installations.
+
+See `docs/v1.3.0-notes.md` for decisions, verification results and known limitations.
+
 ## Unreleased
 
 - Added `uses_local_model` for Agent harnesses. A harness that manages its own model or provider (for example a tool configured for a cloud service) can now run without starting the local llama.cpp server.
