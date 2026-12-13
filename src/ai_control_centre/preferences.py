@@ -10,7 +10,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from .config import CURRENT_SETUP_SCHEMA, ConfigError, load_app_config, load_models, load_profiles, load_services
+from .config import (
+    CURRENT_SETUP_SCHEMA,
+    ConfigError,
+    load_app_config,
+    load_harnesses,
+    load_models,
+    load_profiles,
+    load_services,
+)
 from .domain import HarnessConfig, ModelConfig, SetupState, TASK_IDS
 
 
@@ -417,23 +425,39 @@ def _header_parts(inner: str) -> tuple[str, ...]:
 
 
 def _update_service_lines(config_dir: Path, service_id: str, values: Mapping[str, str]) -> None:
-    """Set single-line keys of one [services.<id>] table, keeping all other text.
+    """Set single-line keys of one [services.<id>] table, keeping all other text."""
+
+    def validate(candidate: Path) -> None:
+        services = load_services(candidate)
+        if service_id not in services or not hasattr(services[service_id], "executable"):
+            raise ConfigError(f"[services.{service_id}] is not a process service")
+
+    _update_table_lines(config_dir / "services.toml", ("services", service_id), values, validate)
+
+
+def _update_table_lines(
+    path: Path,
+    table: tuple[str, ...],
+    values: Mapping[str, str],
+    validate: Callable[[Path], object],
+) -> None:
+    """Set single-line keys of one table in a TOML file, keeping all other text.
 
     values maps key -> TOML value text. Existing lines are replaced in place;
     missing keys are inserted after the table header. The result is
-    validated before it replaces services.toml.
+    validated before it replaces the file.
     """
-    path = config_dir / "services.toml"
     lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    label = ".".join(table)
 
     header_index = None
     for index, line in enumerate(lines):
         match = _TABLE_HEADER.match(line)
-        if match and _header_parts(match.group("inner")) == ("services", service_id):
+        if match and _header_parts(match.group("inner")) == table:
             header_index = index
             break
     if header_index is None:
-        raise ValueError(f"services.toml has no [services.{service_id}] table to update")
+        raise ValueError(f"{path.name} has no [{label}] table to update")
     end = next(
         (index for index in range(header_index + 1, len(lines)) if _ANY_HEADER.match(lines[index])),
         len(lines),
@@ -450,7 +474,7 @@ def _update_service_lines(config_dir: Path, service_id: str, values: Mapping[str
                 multiline_string = rest.startswith(('"""', "'''"))
                 open_array = rest.startswith("[") and rest.count("[") > rest.count("]")
                 if multiline_string or open_array:
-                    raise ValueError(f"[services.{service_id}] {key} spans several lines; edit it by hand")
+                    raise ValueError(f"[{label}] {key} spans several lines; edit it by hand")
                 lines[index] = match.group("indent") + new_line
                 break
         else:
@@ -458,15 +482,29 @@ def _update_service_lines(config_dir: Path, service_id: str, values: Mapping[str
             insert_at += 1
             end += 1
 
-    def validate(candidate: Path) -> None:
-        services = load_services(candidate)
-        if service_id not in services or not hasattr(services[service_id], "executable"):
-            raise ConfigError(f"[services.{service_id}] is not a process service")
-
     try:
         _write_text_atomic(path, "".join(lines), validate)
     except (ConfigError, tomllib.TOMLDecodeError) as exc:
-        raise ValueError(f"Updating [services.{service_id}] would make services.toml invalid: {exc}") from exc
+        raise ValueError(f"Updating [{label}] would make {path.name} invalid: {exc}") from exc
+
+
+def save_harness_launch_mode(config_dir: Path, harness_id: str, local_inference: bool) -> None:
+    """Remember whether an Agent harness starts with local inference.
+
+    True is "Harness + local inference" (the local llama.cpp server starts
+    first); False is "Harness only". Only that one line of profiles.toml is
+    changed, so comments and the rest of the file stay as they were.
+    """
+    path = config_dir / "profiles.toml"
+
+    def validate(candidate: Path) -> None:
+        harnesses = load_harnesses(candidate, load_services(config_dir / "services.toml"))
+        if harness_id not in harnesses:
+            raise ConfigError(f"harness '{harness_id}' is missing")
+
+    _update_table_lines(
+        path, ("harnesses", harness_id), {"uses_local_model": "true" if local_inference else "false"}, validate
+    )
 
 
 def update_service_paths(

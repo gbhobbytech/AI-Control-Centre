@@ -37,7 +37,7 @@ from .discovery import (
     validate_llama_executable,
 )
 from .domain import HarnessConfig, ModelConfig, ProcessServiceConfig, SetupState, TASK_IDS
-from .harnesses import discover_agent_harnesses
+from .harnesses import discover_agent_harnesses, harness_requires_local_inference
 from .health import url_endpoint
 from .preferences import (
     add_service_conflict_group,
@@ -118,6 +118,8 @@ class SetupDraft:
     add_gpu_conflict_group: bool = True
     # Agents added in the wizard. Their services are written on Save & Finish.
     pending_agents: list[PendingAgent] = field(default_factory=list)
+    # Configured services, to tell whether a harness depends on the local model.
+    known_services: Mapping[str, object] = field(default_factory=dict)
 
     @property
     def needs_llama(self) -> bool:
@@ -125,9 +127,11 @@ class SetupDraft:
 
     @property
     def agent_needs_model(self) -> bool:
-        """False when the chosen Agent harness manages its own model or provider."""
+        """False when Agent starts as "Harness only" (no local inference)."""
         harness = self.harnesses.get(self.agent_harness) if self.agent_harness else None
-        return harness is None or harness.uses_local_model
+        return harness is None or harness.uses_local_model or harness_requires_local_inference(
+            harness, self.known_services
+        )
 
     def task_needs_model(self, task: str) -> bool:
         return task != "agent" or self.agent_needs_model
@@ -291,6 +295,7 @@ class SetupSession:
                 for sid in (agent_profile.services if agent_profile else ())
                 if sid in config.services and getattr(config.services[sid], "uses_model", False)
             ),
+            known_services=config.services,
             prompt=PromptChoices(
                 enabled=workshop.enabled,
                 model=workshop.preferred_model,
@@ -608,7 +613,7 @@ class SetupSession:
             model_lines = []
             for task in self._llm_enabled():
                 if not draft.task_needs_model(task):
-                    model_lines.append(f"{ENVIRONMENT_NAMES[task]}: no local model (the harness manages its own)")
+                    model_lines.append(f"{ENVIRONMENT_NAMES[task]}: Harness only (no local model is started)")
                     continue
                 model_id = draft.task_models.get(task)
                 model = self.models.get(model_id) if model_id else None

@@ -32,11 +32,16 @@ from .feedback import (
 )
 from .domain import ProcessServiceConfig, ServiceState, TASK_IDS
 from .manager import ConflictError, ModelChangeError, ServiceManager, SwitchRequired
-from .harnesses import visible_service_ids
+from .harnesses import (
+    harness_requires_local_inference,
+    local_inference_endpoint,
+    starts_local_inference,
+    visible_service_ids,
+)
 from .login_link import shown_log_lines
 from .models import smallest_complete_model
 from .monitoring import GpuStatus, HostStatus, LinuxHostMonitor, create_gpu_monitor, describe_gpu_memory, settle_gpu_memory
-from .preferences import save_dismissed_attention, save_window_size
+from .preferences import save_dismissed_attention, save_harness_launch_mode, save_window_size
 from .prompt_client import PromptClient, prompt_service_action, select_prompt
 from .settings_ui import SettingsWindow, SetupWizard
 from .theme import apply_theme, style_classic
@@ -213,6 +218,7 @@ class ControlCentreWindow(tk.Tk):
         self._rebuild_model_menu()
         self.model_button.grid(row=0, column=1, sticky="ew")
         ttk.Button(model_row, text="Tune model…", command=self._open_model_tuning).grid(row=0, column=2, padx=(10, 0))
+        self._build_agent_row(task)
 
         message = ttk.Frame(outer)
         message.grid(row=2, column=0, sticky="ew", pady=(0, 10))
@@ -249,6 +255,167 @@ class ControlCentreWindow(tk.Tk):
         workspace.add(prompt_panel, weight=3)
         self._build_system_panel(system_panel)
         self._build_prompt_panel(prompt_panel)
+
+    # --- Agent launch configuration -------------------------------------------
+
+    def _build_agent_row(self, task: ttk.LabelFrame) -> None:
+        """Harness only / Harness + local inference, for the selected Agent harness."""
+        self.agent_row = ttk.Frame(task)
+        self.agent_row.grid(row=3, column=0, columnspan=5, sticky="ew", pady=(10, 0))
+        self.agent_row.columnconfigure(4, weight=1)
+        self.agent_mode_var = tk.StringVar(value="harness")
+        self.agent_name_var = tk.StringVar(value="")
+        self.agent_hint_var = tk.StringVar(value="")
+        ttk.Label(self.agent_row, text="Agent:").grid(row=0, column=0, sticky="w", padx=(0, 8))
+        ttk.Label(self.agent_row, textvariable=self.agent_name_var, font="AppHeading").grid(
+            row=0, column=1, sticky="w", padx=(0, 16)
+        )
+        self.agent_only_radio = ttk.Radiobutton(
+            self.agent_row, text="Harness only", value="harness",
+            variable=self.agent_mode_var, command=self._agent_mode_changed,
+        )
+        self.agent_only_radio.grid(row=0, column=2, sticky="w", padx=(0, 12))
+        self.agent_local_radio = ttk.Radiobutton(
+            self.agent_row, text="Harness + local inference", value="local",
+            variable=self.agent_mode_var, command=self._agent_mode_changed,
+        )
+        self.agent_local_radio.grid(row=0, column=3, sticky="w")
+        self.agent_only_tip = HoverTip(
+            self.agent_only_radio,
+            "Start only the agent. No local model is loaded and no GPU memory is reserved; "
+            "the agent uses the providers set up inside it.",
+        )
+        HoverTip(
+            self.agent_local_radio,
+            "Start the local llama.cpp server with the Agent model first, wait until it is ready, "
+            "then start the agent. The agent can use it alongside its other providers.",
+        )
+        ttk.Label(self.agent_row, textvariable=self.agent_hint_var, style="Muted.TLabel", wraplength=640).grid(
+            row=0, column=4, sticky="e", padx=(16, 0)
+        )
+        self.agent_row.grid_remove()
+
+    def _agent_harness(self):
+        profile = self.config_data.profiles.get("agent")
+        if profile is None or not profile.harness or not self.config_data.settings.environment_enabled("agent"):
+            return None, None
+        return profile, self.config_data.harnesses.get(profile.harness)
+
+    def _agent_model_service(self, profile) -> str | None:
+        for service_id in profile.services:
+            config = self.config_data.services.get(service_id)
+            if isinstance(config, ProcessServiceConfig) and config.uses_model:
+                return service_id
+        return None
+
+    def _refresh_agent_row(self) -> None:
+        if not hasattr(self, "agent_row"):
+            return
+        profile, harness = self._agent_harness()
+        if harness is None:
+            self.agent_row.grid_remove()
+            return
+        services = self.config_data.services
+        required = harness_requires_local_inference(harness, services)
+        local = starts_local_inference(harness, services)
+        self.agent_name_var.set(harness.display_name)
+        self.agent_mode_var.set("local" if local else "harness")
+        self.agent_only_radio.configure(state="disabled" if required else "normal")
+        if required:
+            self.agent_only_tip.text = f"{harness.display_name} depends on the local model server, so it always starts it."
+            hint = f"{harness.display_name} needs the local model, so local inference always starts."
+        elif local:
+            endpoint = local_inference_endpoint(profile.services, services)
+            model = self._model_display(profile.default_model) if profile.default_model else "no model chosen"
+            hint = f"Local model: {model}" + (f" at {endpoint}" if endpoint else "")
+        else:
+            hint = f"Starts {harness.display_name} only; it uses the providers set up inside it."
+        self.agent_hint_var.set(hint)
+        self.agent_row.grid()
+
+    def _agent_mode_changed(self) -> None:
+        profile, harness = self._agent_harness()
+        if harness is None:
+            return
+        wanted = self.agent_mode_var.get() == "local"
+        if wanted == harness.uses_local_model:
+            return
+        if self.operation_busy or self.prompt_busy:
+            self.status_var.set("Wait for the current operation before changing how Agent starts.")
+            self._refresh_agent_row()
+            return
+        try:
+            save_harness_launch_mode(self.config_dir, harness.id, wanted)
+        except Exception as exc:  # noqa: BLE001 - configuration UI boundary
+            messagebox.showerror("Agent", f"Could not save the Agent launch setting:\n\n{exc}", parent=self)
+            self._refresh_agent_row()
+            return
+        updated = dc_replace(harness, uses_local_model=wanted)
+        self.config_data = dc_replace(
+            self.config_data, harnesses={**self.config_data.harnesses, harness.id: updated}
+        )
+        self.manager = ServiceManager(self.config_data)
+        self._update_capabilities()
+        label = "Harness + local inference" if wanted else "Harness only"
+        self.status_var.set(f"Agent will start as {label}.")
+        self._offer_local_inference_change(profile, updated, wanted)
+
+    def _service_active(self, service_id: str, *, owned_only: bool = False) -> bool:
+        status = getattr(self, "_last_snapshot", {}).get(service_id)
+        if status is None or isinstance(status, Exception):
+            return False
+        states = {ServiceState.READY, ServiceState.RUNNING_NOT_READY}
+        if not owned_only:
+            states.add(ServiceState.EXTERNAL)
+        return status.state in states
+
+    def _offer_local_inference_change(self, profile, harness, local: bool) -> None:
+        """While the agent runs, start or stop only the local model server; the agent keeps running."""
+        if not any(self._service_active(sid) for sid in harness.services):
+            return
+        llama = self._agent_model_service(profile)
+        if llama is None:
+            return
+        name = harness.display_name
+        if local and not self._service_active(llama):
+            if messagebox.askyesno(
+                "Agent",
+                f"{name} is running. Start local inference now?\n\n{name} keeps running; "
+                "it can use the local model once the server is ready.",
+                parent=self,
+            ):
+                self._start_local_inference(llama, profile.default_model)
+        elif not local and self._service_active(llama, owned_only=True):
+            if messagebox.askyesno(
+                "Agent",
+                f"Stop local inference to free its memory?\n\n{name} keeps running "
+                "and can continue with its other providers.",
+                parent=self,
+            ):
+                self._stop_service(llama)
+
+    def _start_local_inference(self, service_id: str, model_id: str | None, *, stop_conflicts=False, replace_model=False) -> None:
+        if model_id is None:
+            self.status_var.set("Choose a model for Agent in Settings before starting local inference.")
+            return
+        if not self._review_model_before_start([service_id], model_id):
+            return
+
+        def retry(reason: str) -> None:
+            self._start_local_inference(
+                service_id, model_id,
+                stop_conflicts=stop_conflicts or reason == "conflict",
+                replace_model=replace_model or reason == "model",
+            )
+
+        self._run_worker(
+            f"Starting local inference with {self._model_display(model_id)}...",
+            lambda: self.manager.start_service(
+                service_id, model_id=model_id, stop_conflicts=stop_conflicts,
+                replace_model=replace_model, after_stops=self._after_switch_stops,
+            ),
+            retry,
+        )
 
     def _build_service_rows(self) -> None:
         """One row per service. Rebuilt when the set of services changes."""
@@ -668,6 +835,7 @@ class ControlCentreWindow(tk.Tk):
             self.attention_var.set("")
             self._attention_page = None
             self.attention_row.grid_remove()
+        self._refresh_agent_row()
         prompt_available, prompt_reason = self._prompt_helper_capability()
         self.capability_reasons["prompt_helper"] = prompt_reason
         if hasattr(self, "improve_button"):
@@ -1251,6 +1419,7 @@ class ControlCentreWindow(tk.Tk):
         self.after(100, self._drain_events)
 
     def _apply_status_snapshot(self, snapshot: dict[str, object]) -> None:
+        self._last_snapshot = dict(snapshot)
         counts: dict[str, int] = {}
         for service_id, value in snapshot.items():
             if service_id not in self.service_vars:

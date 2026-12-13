@@ -11,7 +11,13 @@ from .agent_ui import AddAgentDialog
 from .config import AppConfig, load_app_config
 from .discovery import COMFYUI, LLAMA_CPP, Installation
 from .domain import HarnessConfig, TASK_IDS
-from .harnesses import available_custom_harness_services, discover_agent_harnesses, harness_summary
+from .harnesses import (
+    available_custom_harness_services,
+    discover_agent_harnesses,
+    harness_requires_local_inference,
+    harness_summary,
+    starts_local_inference,
+)
 from .models import model_total_size_bytes
 from .monitoring import create_gpu_monitor
 from .preferences import rescan_models, save_preferences, save_appearance
@@ -216,7 +222,19 @@ def _harness_slug(text: str) -> str:
     return value or "agent_harness"
 
 
-NO_LOCAL_MODEL_NOTE = "This agent manages its own model, so no local model will be started for it. Your choice is kept in case you switch agents."
+NO_LOCAL_MODEL_NOTE = (
+    "Harness only: no local model is started for Agent. The model chosen here is kept "
+    "for when you switch to Harness + local inference."
+)
+LAUNCH_CHOICES = (
+    ("Harness + local inference", True),
+    ("Harness only", False),
+)
+LAUNCH_HELP = (
+    "Harness only starts just the agent, which uses the providers set up inside it. "
+    "Harness + local inference starts the local llama.cpp server with the Agent model first. "
+    "You can also switch this on the main window."
+)
 
 
 class CustomHarnessDialog(tk.Toplevel):
@@ -277,12 +295,12 @@ class CustomHarnessDialog(tk.Toplevel):
         self._refresh_open_menu(existing.open_service if existing else None)
 
         ttk.Checkbutton(
-            outer, text="This agent uses the local model (starts the llama.cpp server)",
+            outer, text="Start with local inference (Harness + local inference)",
             variable=self.uses_model_var,
         ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 0))
         ttk.Label(
             outer,
-            text="Untick this if the agent manages its own model or provider. Cloud access and keys are set up inside the agent, not here.",
+            text="Untick to start only the agent (Harness only). Online providers and keys are set up inside the agent, not here.",
             style="Muted.TLabel", wraplength=620,
         ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(2, 0))
 
@@ -479,9 +497,22 @@ class SettingsWindow(tk.Toplevel):
         ttk.Label(parent, text="The harness supplies the agent runtime/interface. Unless it manages its own model, the Agent task uses the selected LLM.", style="Muted.TLabel", wraplength=620).grid(row=6, column=0, columnspan=3, sticky="w", pady=(2, 0))
         self.agent_model_note = ttk.Label(parent, text=NO_LOCAL_MODEL_NOTE, style="Muted.TLabel", wraplength=620)
         self.agent_model_note.grid(row=7, column=0, columnspan=3, sticky="w", pady=(2, 0))
-        self.harness_var.trace_add("write", lambda *_args: self._update_agent_model_state())
+        ttk.Label(parent, text="Agent starts as").grid(row=8, column=0, sticky="nw", pady=(10, 6), padx=(0, 12))
+        launch = ttk.Frame(parent)
+        launch.grid(row=8, column=1, columnspan=2, sticky="w", pady=(10, 6))
+        self.agent_launch_var = tk.BooleanVar(value=True)
+        self.agent_launch_radios = []
+        for column, (label, value) in enumerate(LAUNCH_CHOICES):
+            radio = ttk.Radiobutton(launch, text=label, value=value, variable=self.agent_launch_var,
+                                    command=self._agent_launch_changed)
+            radio.grid(row=0, column=column, sticky="w", padx=(0, 16))
+            self.agent_launch_radios.append(radio)
+        ttk.Label(parent, text=LAUNCH_HELP, style="Muted.TLabel", wraplength=620).grid(
+            row=9, column=0, columnspan=3, sticky="w"
+        )
+        self.harness_var.trace_add("write", lambda *_args: self._harness_choice_changed())
         self._refresh_model_menus()
-        self._update_agent_model_state()
+        self._harness_choice_changed()
 
     def _build_harnesses(self, parent) -> None:
         parent.columnconfigure(0, weight=1)
@@ -741,7 +772,26 @@ class SettingsWindow(tk.Toplevel):
     def _agent_uses_local_model(self) -> bool:
         harness_id = self.harness_menu.selected_id() if self.harness_menu is not None else None
         harness = self.state_data.harnesses.get(harness_id) if harness_id else None
-        return harness is None or harness.uses_local_model
+        return harness is None or starts_local_inference(harness, self.state_data.config.services)
+
+    def _harness_choice_changed(self) -> None:
+        """Show the chosen harness's own launch configuration."""
+        harness_id = self.harness_menu.selected_id() if self.harness_menu is not None else None
+        harness = self.state_data.harnesses.get(harness_id) if harness_id else None
+        if hasattr(self, "agent_launch_var"):
+            required = harness is not None and harness_requires_local_inference(harness, self.state_data.config.services)
+            self.agent_launch_var.set(self._agent_uses_local_model())
+            for radio, (_label, value) in zip(self.agent_launch_radios, LAUNCH_CHOICES):
+                disabled = harness is None or (required and not value)
+                radio.configure(state="disabled" if disabled else "normal")
+        self._update_agent_model_state()
+
+    def _agent_launch_changed(self) -> None:
+        harness_id = self.harness_menu.selected_id() if self.harness_menu is not None else None
+        harness = self.state_data.harnesses.get(harness_id) if harness_id else None
+        if harness is not None:
+            self.state_data.harnesses[harness_id] = dc_replace(harness, uses_local_model=bool(self.agent_launch_var.get()))
+        self._update_agent_model_state()
 
     def _update_agent_model_state(self) -> None:
         menu = self.model_menus.get("agent")
@@ -1463,24 +1513,55 @@ class SetupWizard(tk.Toplevel):
                 hid: harness_summary(h, self.session.config.services, pending) for hid, h in draft.harnesses.items()
             }
             self.harness_menu.set_harnesses(draft.harnesses, draft.agent_harness, summaries)
-            self.harness_menu.listbox.bind("<<ListboxSelect>>", lambda _event: self._update_agent_model_state())
+            self.harness_menu.listbox.bind("<<ListboxSelect>>", lambda _event: self._wizard_harness_selected())
             actions = ttk.Frame(body)
             actions.grid(row=row + 2, column=1, columnspan=2, sticky="w", pady=4)
             ttk.Button(actions, text="Add an Agent…", style="Primary.TButton", command=self._add_agent).pack(side="left")
             ttk.Button(actions, text="Scan Existing Services", command=self._scan_harnesses).pack(side="left", padx=8)
             ttk.Button(actions, text="Group Services…", command=self._add_custom_harness).pack(side="left")
-            ttk.Label(body, text="The harness supplies the agent runtime and interface. Unless it manages its own model, Agent uses the model chosen above.", style="Muted.TLabel", wraplength=650).grid(row=row + 3, column=0, columnspan=3, sticky="w", pady=(6, 0))
+            ttk.Label(body, text="Agent starts as").grid(row=row + 3, column=0, sticky="nw", pady=(10, 4), padx=(0, 12))
+            launch = ttk.Frame(body)
+            launch.grid(row=row + 3, column=1, columnspan=2, sticky="w", pady=(10, 4))
+            self.wizard_launch_var = tk.BooleanVar(value=True)
+            self.wizard_launch_radios = []
+            for column, (label, value) in enumerate(LAUNCH_CHOICES):
+                radio = ttk.Radiobutton(launch, text=label, value=value, variable=self.wizard_launch_var,
+                                        command=self._wizard_launch_changed)
+                radio.grid(row=0, column=column, sticky="w", padx=(0, 16))
+                self.wizard_launch_radios.append(radio)
+            ttk.Label(body, text=LAUNCH_HELP, style="Muted.TLabel", wraplength=650).grid(row=row + 4, column=0, columnspan=3, sticky="w")
+        self._wizard_harness_selected()
+
+    def _wizard_selected_harness(self):
+        harness_id = self.harness_menu.selected_id() if getattr(self, "harness_menu", None) is not None else None
+        return harness_id, (self.session.draft.harnesses.get(harness_id) if harness_id else None)
+
+    def _wizard_harness_selected(self) -> None:
+        harness_id, harness = self._wizard_selected_harness()
+        if getattr(self, "harness_menu", None) is not None and hasattr(self, "wizard_launch_var"):
+            services = self.session.config.services
+            required = harness is not None and harness_requires_local_inference(harness, services)
+            self.wizard_launch_var.set(harness is None or starts_local_inference(harness, services))
+            for radio, (_label, value) in zip(self.wizard_launch_radios, LAUNCH_CHOICES):
+                radio.configure(state="disabled" if harness is None or (required and not value) else "normal")
+        self._update_agent_model_state()
+
+    def _wizard_launch_changed(self) -> None:
+        harness_id, harness = self._wizard_selected_harness()
+        if harness is not None:
+            self.session.draft.harnesses[harness_id] = dc_replace(
+                harness, uses_local_model=bool(self.wizard_launch_var.get())
+            )
         self._update_agent_model_state()
 
     def _update_agent_model_state(self) -> None:
-        """Grey out the Agent model list when the chosen harness brings its own model."""
+        """Grey out the Agent model list when Agent starts as Harness only."""
         menu = self.task_menus.get("agent") if hasattr(self, "task_menus") else None
         note = getattr(self, "agent_model_note", None)
         if menu is None or note is None:
             return
-        harness_id = self.harness_menu.selected_id() if self.harness_menu is not None else None
-        harness = self.session.draft.harnesses.get(harness_id) if harness_id else None
-        uses_model = harness is None or harness.uses_local_model
+        _harness_id, harness = self._wizard_selected_harness()
+        uses_model = harness is None or starts_local_inference(harness, self.session.config.services)
         menu.set_enabled(uses_model)
         if uses_model:
             note.grid_remove()

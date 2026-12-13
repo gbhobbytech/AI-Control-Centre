@@ -65,6 +65,52 @@ def harness_summary(
     return text
 
 
+def harness_requires_local_inference(harness: HarnessConfig, services: Mapping[str, ServiceConfig]) -> bool:
+    """True when a harness service depends on a model-loading service.
+
+    Such a harness (for example one whose service declares
+    dependencies = ["llama"]) always starts local inference, so "Harness
+    only" is not available for it.
+    """
+    pending = list(harness.services)
+    seen: set[str] = set()
+    while pending:
+        service_id = pending.pop()
+        if service_id in seen or service_id not in services:
+            continue
+        seen.add(service_id)
+        service = services[service_id]
+        if _service_is_main_llm(service):
+            return True
+        pending.extend(service.dependencies)
+    return False
+
+
+def starts_local_inference(harness: HarnessConfig, services: Mapping[str, ServiceConfig]) -> bool:
+    """The launch configuration that will really be used for this harness."""
+    return harness.uses_local_model or harness_requires_local_inference(harness, services)
+
+
+def local_inference_endpoint(
+    profile_services: tuple[str, ...], services: Mapping[str, ServiceConfig]
+) -> str | None:
+    """The OpenAI-compatible address of the local model server a profile starts.
+
+    Agents reach the local model through their own provider settings; this is
+    the base URL to use there, for example http://127.0.0.1:8080/v1.
+    """
+    from urllib.parse import urlsplit
+
+    for service_id in profile_services:
+        service = services.get(service_id)
+        if service is None or not _service_is_main_llm(service) or service.health is None:
+            continue
+        parsed = urlsplit(service.health.url)
+        if parsed.scheme in {"http", "https"} and parsed.netloc:
+            return f"{parsed.scheme}://{parsed.netloc}/v1"
+    return None
+
+
 def _slug(text: str) -> str:
     value = re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
     return value or "agent_harness"
