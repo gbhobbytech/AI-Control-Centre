@@ -144,6 +144,30 @@ def failure_advice(exc: Exception, config: AppConfig) -> FailureAdvice:
     )
 
 
+LOW_VRAM_FRACTION = 0.25
+
+
+def gpu_memory_warning(gpu, *, starts_gpu_work: bool, owned_gpu_running: bool) -> str | None:
+    """A caution when other programs already use most of the GPU memory.
+
+    Conflict groups only know about services AI Control Centre manages. When
+    a GPU workload is about to start, none of ours is running, and little
+    VRAM is free, the memory is held by something else (for example a
+    llama-server started by hand). Nothing is stopped; the user decides.
+    """
+    if not starts_gpu_work or owned_gpu_running or gpu is None or not getattr(gpu, "available", False):
+        return None
+    total = getattr(gpu, "memory_total_mib", None)
+    free = getattr(gpu, "memory_free_mib", None)
+    if not total or free is None or free >= total * LOW_VRAM_FRACTION:
+        return None
+    return (
+        f"Only {free / 1024:.1f} GB of {total / 1024:.1f} GB GPU memory is free, and AI Control Centre is not "
+        "running anything on the GPU, so another program is using it. Starting now may fail or run slowly. "
+        "AI Control Centre will not stop programs it did not start."
+    )
+
+
 def startup_error_text(config_dir: Path, exc: Exception) -> str:
     """Explain why the app could not open, for a desktop launch with no terminal."""
     return (

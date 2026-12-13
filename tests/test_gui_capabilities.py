@@ -254,3 +254,21 @@ def test_dismissal_is_remembered_in_settings(tmp_path: Path):
     save_dismissed_attention(tmp_path, None)
     assert load_settings(settings).dismissed_attention is None
     assert "ui" not in settings.read_text(encoding="utf-8")
+
+
+# --- GPU memory held by other programs ------------------------------------------
+
+
+def test_low_free_vram_with_nothing_of_ours_running_warns():
+    from ai_control_centre.feedback import gpu_memory_warning
+    from ai_control_centre.monitoring import GpuStatus
+
+    busy = GpuStatus(True, "nvidia-smi", "RTX A2000", memory_total_mib=12282, memory_used_mib=10800)
+    warning = gpu_memory_warning(busy, starts_gpu_work=True, owned_gpu_running=False)
+    assert "1.4 GB of 12.0 GB" in warning and "will not stop programs it did not start" in warning
+    # Our own GPU service is the user: the conflict rules already handle a switch.
+    assert gpu_memory_warning(busy, starts_gpu_work=True, owned_gpu_running=True) is None
+    assert gpu_memory_warning(busy, starts_gpu_work=False, owned_gpu_running=False) is None  # e.g. Harness only
+    roomy = GpuStatus(True, "nvidia-smi", "RTX A2000", memory_total_mib=12282, memory_used_mib=900)
+    assert gpu_memory_warning(roomy, starts_gpu_work=True, owned_gpu_running=False) is None
+    assert gpu_memory_warning(GpuStatus(False, "none"), starts_gpu_work=True, owned_gpu_running=False) is None

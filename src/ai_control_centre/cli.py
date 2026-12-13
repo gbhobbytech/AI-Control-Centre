@@ -28,10 +28,19 @@ def _print_models(config) -> None:
         state = "ready" if model.complete else "INCOMPLETE"
         split = f" split {len(model.shard_paths)}/{model.expected_shards}" if model.split else ""
         quant = f" [{model.quant}]" if model.quant else ""
-        print(f"{model_id}: {model.display_name}{quant} - {state}{split}")
+        vision = " vision" if model.vision and model.projector_path else ""
+        print(f"{model_id}: {model.display_name}{quant} - {state}{split}{vision}")
         print(f"  {model.path}")
         if model.warning:
             print(f"  warning: {model.warning}")
+    from .models import scan_gguf
+
+    scan = scan_gguf(config.settings.llm_model_roots)
+    supporting = (*scan.projectors, *scan.auxiliary)
+    if supporting:
+        print("\nSupporting files (not offered as models):")
+        for item in supporting:
+            print(f"  {item.path} - {item.reason}")
 
 
 def _show_model(config, model_id: str) -> None:
@@ -59,6 +68,19 @@ def _show_model(config, model_id: str) -> None:
         print(f"cache_type_k: {model.cache_type_k}")
     if model.cache_type_v:
         print(f"cache_type_v: {model.cache_type_v}")
+    print(f"engine: {model.engine or 'default'}")
+    print(f"gpu_allocation: {model.gpu_strategy or 'manual'}")
+    if model.gpu_strategy == "fit":
+        print(f"fit_target_mib: {model.fit_target_mib or 1024}")
+    for name in ("threads", "threads_batch", "block_count"):
+        if getattr(model, name) is not None:
+            print(f"{name}: {getattr(model, name)}")
+    if model.projector_path is not None:
+        how = "found with the model" if model.projector_auto else "chosen"
+        print(f"projector: {model.projector_path} ({how})")
+    print(f"vision: {str(bool(model.vision and model.projector_path)).lower()}")
+    if model.extra_args:
+        print(f"extra_args: {' '.join(model.extra_args)}")
     if model.estimated_vram_mib is not None:
         print(f"estimated_vram_mib: {model.estimated_vram_mib}")
     if model.warning:

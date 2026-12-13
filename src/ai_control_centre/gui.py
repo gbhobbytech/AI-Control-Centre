@@ -27,6 +27,7 @@ from .feedback import (
     attention_text,
     attention_visible,
     failure_advice,
+    gpu_memory_warning,
     startup_error_text,
     task_tooltip,
 )
@@ -360,6 +361,27 @@ class ControlCentreWindow(tk.Tk):
         self.status_var.set(f"Agent will start as {label}.")
         self._offer_local_inference_change(profile, updated, wanted)
 
+    def _confirm_gpu_headroom(self, service_ids) -> bool:
+        """Ask first when other programs hold most of the GPU memory (see feedback.gpu_memory_warning)."""
+        try:
+            order = self.manager.dependency_order(service_ids)
+        except (KeyError, RuntimeError):
+            return True
+        services = self.config_data.services
+        starts_gpu = any(
+            getattr(services.get(sid), "gpu", False) and not self._service_active(sid) for sid in order
+        )
+        owned_gpu = any(
+            getattr(service, "gpu", False) and self._service_active(sid, owned_only=True)
+            for sid, service in services.items()
+        )
+        warning = gpu_memory_warning(
+            getattr(self, "_last_gpu", None), starts_gpu_work=starts_gpu, owned_gpu_running=owned_gpu
+        )
+        if warning is None:
+            return True
+        return messagebox.askyesno("GPU memory in use", warning + "\n\nStart anyway?", parent=self)
+
     def _service_active(self, service_id: str, *, owned_only: bool = False) -> bool:
         status = getattr(self, "_last_snapshot", {}).get(service_id)
         if status is None or isinstance(status, Exception):
@@ -399,6 +421,8 @@ class ControlCentreWindow(tk.Tk):
             self.status_var.set("Choose a model for Agent in Settings before starting local inference.")
             return
         if not self._review_model_before_start([service_id], model_id):
+            return
+        if not (stop_conflicts or replace_model) and not self._confirm_gpu_headroom([service_id]):
             return
 
         def retry(reason: str) -> None:
@@ -923,6 +947,14 @@ class ControlCentreWindow(tk.Tk):
             profile_base_services(profile, self.config_data.harnesses), model
         ):
             return False
+        first_attempt = not (stop_conflicts or replace_model)
+        if (
+            first_attempt
+            and profile_id != self.prompt_config.startup_profile
+            and not self._confirm_gpu_headroom(self.manager._profile_services(profile))
+        ):
+            self.status_var.set("Start cancelled")
+            return False
         model_text = f" with {self._model_display(model)}" if model else ""
 
         def operation():
@@ -968,6 +1000,9 @@ class ControlCentreWindow(tk.Tk):
         config = self.config_data.services[service_id]
         model = self._model_for_service(service_id)
         if not self._review_model_before_start([service_id], model):
+            return
+        if not (stop_conflicts or replace_model) and not self._confirm_gpu_headroom([service_id]):
+            self.status_var.set("Start cancelled")
             return
 
         def operation():
@@ -1483,6 +1518,7 @@ class ControlCentreWindow(tk.Tk):
             self.prompt_helper_var.set("Stopped")
 
     def _apply_system(self, gpu: GpuStatus, host: HostStatus) -> None:
+        self._last_gpu = gpu
         if not gpu.available:
             self.gpu_name_var.set(f"Unavailable ({gpu.detail})")
             self.vram_var.set("Unavailable")
