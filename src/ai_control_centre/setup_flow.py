@@ -207,7 +207,7 @@ class SetupSession:
         self.config: AppConfig = load_app_config(config_dir)
         self._opened = {name: _digest(config_dir / name) for name in _GUARDED_FILES}
         self.report: DiscoveryReport = discover_installations(
-            self.config.services, home=home, path_env=path_env
+            self.config.services, home=home, path_env=path_env, engines=self.config.settings.engines
         )
         self.models: dict[str, ModelConfig] = dict(self.config.models)
         self.draft = self._initial_draft()
@@ -326,7 +326,9 @@ class SetupSession:
         return [a for a in self.draft.pending_agents if a.harness.id in self.draft.harnesses]
 
     def rediscover(self) -> DiscoveryReport:
-        self.report = discover_installations(self.config.services, home=self.home, path_env=self.path_env)
+        self.report = discover_installations(
+            self.config.services, home=self.home, path_env=self.path_env, engines=self.config.settings.engines
+        )
         return self.report
 
     def choose_llama_path(self, path: Path | str) -> Installation:

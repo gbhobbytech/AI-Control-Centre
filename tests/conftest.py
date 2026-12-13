@@ -41,3 +41,33 @@ def _isolated_home(tmp_path_factory, monkeypatch):
     home = tmp_path_factory.mktemp("isolated-home")
     monkeypatch.setenv("HOME", str(home))
     return home
+
+
+def write_gguf(path, metadata=None, *, tensors=1, pad=64):
+    """Write a small but valid GGUF header with the given string/int metadata."""
+    import struct
+
+    def string(text):
+        data = text.encode("utf-8")
+        return struct.pack("<Q", len(data)) + data
+
+    items = []
+    for key, value in (metadata or {}).items():
+        if isinstance(value, bool):
+            items.append(string(key) + struct.pack("<I", 7) + struct.pack("<?", value))
+        elif isinstance(value, int):
+            items.append(string(key) + struct.pack("<I", 4) + struct.pack("<I", value))
+        elif isinstance(value, list):
+            body = struct.pack("<IQ", 8, len(value)) + b"".join(string(str(item)) for item in value)
+            items.append(string(key) + struct.pack("<I", 9) + body)
+        else:
+            items.append(string(key) + struct.pack("<I", 8) + string(str(value)))
+    header = b"GGUF" + struct.pack("<IQQ", 3, tensors, len(items)) + b"".join(items)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(header + b"\0" * pad)
+    return path
+
+
+@pytest.fixture
+def gguf():
+    return write_gguf

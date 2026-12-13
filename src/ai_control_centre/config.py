@@ -9,7 +9,9 @@ from typing import Any, TypeVar
 from urllib.parse import urlparse
 
 from .domain import (
+    DEFAULT_ENGINE_ID,
     DockerServiceConfig,
+    EngineConfig,
     HealthCheckConfig,
     HarnessConfig,
     ModelConfig,
@@ -21,8 +23,9 @@ from .domain import (
     SetupState,
     TASK_IDS,
 )
+from .gguf import ROLE_MODEL, classify_gguf, read_gguf_info
 from .models import discover_models
-from .tuning import CURRENT_TUNING_SCHEMA
+from .tuning import CURRENT_TUNING_SCHEMA, GPU_STRATEGIES
 
 
 # Schema 3 (v1.3.0) records which task environments the user runs.
@@ -104,6 +107,9 @@ class Settings:
     environments_explicit: bool = False
     # Fingerprint of the "needs attention" problems the user dismissed.
     dismissed_attention: str | None = None
+    # Additional llama.cpp installations ([engines.<id>]). Models choose one
+    # with `engine = "<id>"`; without that they use the service's own program.
+    engines: Mapping[str, EngineConfig] = field(default_factory=dict)
 
     @property
     def setup_review_pending(self) -> bool:
@@ -276,7 +282,36 @@ def load_settings(path: Path) -> Settings:
         environments=environments,
         environments_explicit=environments_explicit,
         dismissed_attention=_load_dismissed_attention(data.get("ui")),
+        engines=_load_engines(data.get("engines")),
     )
+
+
+def engine_working_directory(executable: Path) -> Path:
+    """The llama.cpp folder for build/bin/llama-server, else the program's folder."""
+    folder = executable.parent
+    if folder.name == "bin" and folder.parent.name == "build":
+        return folder.parent.parent
+    return folder
+
+
+def _load_engines(raw: Any) -> dict[str, EngineConfig]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ConfigError("[engines] must be a table of inference engines")
+    engines: dict[str, EngineConfig] = {}
+    for engine_id, table in raw.items():
+        context = f"[engines.{engine_id}]"
+        if engine_id == DEFAULT_ENGINE_ID:
+            raise ConfigError(f"{context}: '{DEFAULT_ENGINE_ID}' is reserved for the service's own llama-server")
+        if not isinstance(table, dict):
+            raise ConfigError(f"{context} must be a table")
+        executable = Path(_expand(_require_str(table, "executable", context)))
+        cwd_raw = _optional_str(table, "cwd", context)
+        cwd = Path(_expand(cwd_raw)) if cwd_raw else engine_working_directory(executable)
+        display_name = _optional_str(table, "display_name", context) or engine_id
+        engines[engine_id] = EngineConfig(engine_id, display_name, executable, cwd)
+    return engines
 
 
 def _load_dismissed_attention(raw: Any) -> str | None:
@@ -567,10 +602,30 @@ def load_models(path: Path, roots: tuple[Path, ...]) -> dict[str, ModelConfig]:
         else:
             models.pop(base.id, None)
 
+        if not base.discovered and configured_path.is_file():
+            # A configured entry must still be a model, not a supporting file.
+            role, reason = classify_gguf(configured_path, read_gguf_info(configured_path))
+            if role != ROLE_MODEL:
+                base = replace(
+                    base,
+                    complete=False,
+                    warning=f"{configured_path.name} is {reason}, not a model that can run on its own",
+                )
+
         projector_raw = _optional_str(raw, "projector_path", context)
         projector = (
             Path(_expand(projector_raw)) if projector_raw else base.projector_path
         )
+        projector_auto = base.projector_auto and not projector_raw
+        if "vision" in raw and not isinstance(raw["vision"], bool):
+            raise ConfigError(f"{context}: 'vision' must be true or false")
+
+        extra_args_raw = raw.get("extra_args", [])
+        if not isinstance(extra_args_raw, list) or not all(isinstance(item, str) for item in extra_args_raw):
+            raise ConfigError(f"{context}: 'extra_args' must be an array of strings")
+        gpu_strategy = _optional_str(raw, "gpu_strategy", context)
+        if gpu_strategy is not None and gpu_strategy not in GPU_STRATEGIES:
+            raise ConfigError(f"{context}: 'gpu_strategy' must be one of: {', '.join(GPU_STRATEGIES)}")
 
         display_name = raw.get("display_name", base.display_name)
         if not isinstance(display_name, str) or not display_name.strip():
@@ -599,7 +654,8 @@ def load_models(path: Path, roots: tuple[Path, ...]) -> dict[str, ModelConfig]:
             or base.cache_type_k,
             cache_type_v=_optional_str(raw, "cache_type_v", context)
             or base.cache_type_v,
-            vision=bool(raw.get("vision", base.vision)),
+            # A projector chosen by hand implies vision unless vision is set.
+            vision=raw["vision"] if "vision" in raw else (True if projector_raw else base.vision),
             projector_path=projector,
             estimated_vram_mib=_optional_int(raw, "estimated_vram_mib", context)
             if "estimated_vram_mib" in raw
@@ -612,6 +668,13 @@ def load_models(path: Path, roots: tuple[Path, ...]) -> dict[str, ModelConfig]:
             flash_attention=_optional_str(raw, "flash_attention", context),
             max_output_tokens=_optional_int(raw, "max_output_tokens", context),
             startup_timeout_seconds=_optional_int(raw, "startup_timeout_seconds", context),
+            projector_auto=projector_auto,
+            engine=_optional_str(raw, "engine", context),
+            gpu_strategy=gpu_strategy,
+            fit_target_mib=_optional_int(raw, "fit_target_mib", context),
+            threads=_optional_int(raw, "threads", context),
+            threads_batch=_optional_int(raw, "threads_batch", context),
+            extra_args=tuple(extra_args_raw),
         )
 
     from .tuning import model_values, validate_values

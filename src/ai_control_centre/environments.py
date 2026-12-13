@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from enum import Enum
 
 from .config import AppConfig, environment_services, profile_base_services
-from .domain import ProcessServiceConfig, ProfileConfig, TASK_IDS
+from .domain import DEFAULT_ENGINE_ID, ModelConfig, ProcessServiceConfig, ProfileConfig, TASK_IDS
 
 
 class Availability(str, Enum):
@@ -26,6 +26,8 @@ class Availability(str, Enum):
     MODEL_INCOMPLETE = "model_incomplete"
     NEEDS_TUNING = "needs_tuning"
     MISSING_HARNESS = "missing_harness"
+    # The model's chosen inference engine or vision projector is unavailable.
+    LAUNCH_FILES_MISSING = "launch_files_missing"
 
 
 # Setup Wizard page that fixes each kind of problem.
@@ -39,6 +41,7 @@ SETUP_PAGE = {
     Availability.MODEL_INCOMPLETE: "models",
     Availability.NEEDS_TUNING: "launch",
     Availability.MISSING_HARNESS: "models",
+    Availability.LAUNCH_FILES_MISSING: "launch",
 }
 
 
@@ -86,6 +89,37 @@ def missing_software(config: AppConfig, profile: ProfileConfig) -> str | None:
             return f"{service.display_name} not found at {_home_relative(service.executable)}."
         if not service.cwd.is_dir():
             return f"{service.display_name} folder not found: {_home_relative(service.cwd)}."
+    return None
+
+
+def model_launch_problem(config: AppConfig, profile: ProfileConfig, model: ModelConfig) -> str | None:
+    """Why a model cannot launch for this profile: its engine or projector is missing."""
+    from .engines import EngineError, engine_problem, resolve_engine
+    from .tuning import is_llama_service
+
+    prompt_service = config.settings.prompt_workshop.service
+    for service_id in sorted(environment_services(profile, config.services, config.harnesses)):
+        service = config.services[service_id]
+        if (
+            service_id == prompt_service
+            or not isinstance(service, ProcessServiceConfig)
+            or not service.uses_model
+            or not is_llama_service(service)
+        ):
+            continue
+        try:
+            engine = resolve_engine(service, model, config.settings.engines)
+        except EngineError as exc:
+            return str(exc)
+        if engine.id != DEFAULT_ENGINE_ID:
+            problem = engine_problem(engine)
+            if problem is not None:
+                return f"{model.display_name} uses {problem}"
+    if model.vision and model.projector_path is not None and not model.projector_path.is_file():
+        return (
+            f"{model.display_name}: vision projector not found at {_home_relative(model.projector_path)}. "
+            "Choose it again or turn vision off in Model tuning."
+        )
     return None
 
 
@@ -145,6 +179,9 @@ def evaluate_profile(config: AppConfig, profile_id: str) -> EnvironmentStatus:
                 Availability.NEEDS_TUNING,
                 f"{model.display_name} needs launch configuration.",
             )
+        problem = model_launch_problem(config, profile, model)
+        if problem is not None:
+            return status(Availability.LAUNCH_FILES_MISSING, problem)
 
     if profile_id == "agent":
         if not profile.harness:

@@ -125,11 +125,13 @@ def _discover(config_dir: Path) -> int:
     from .discovery import discover_installations
 
     services = {}
+    engines = {}
     try:
-        services = load_app_config(config_dir).services
+        loaded = load_app_config(config_dir)
+        services, engines = loaded.services, loaded.settings.engines
     except (ConfigError, OSError, ValueError) as exc:
         print(f"Note: current configuration not loaded ({exc}); searching common locations only.\n")
-    for line in format_discovery(discover_installations(services)):
+    for line in format_discovery(discover_installations(services, engines=engines)):
         print(line)
     for line in format_agent_discovery(discover_agents(services)):
         print(line)

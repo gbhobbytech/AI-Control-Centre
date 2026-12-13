@@ -74,10 +74,41 @@ class ModelConfig:
     flash_attention: str | None = None
     max_output_tokens: int | None = None
     startup_timeout_seconds: int | None = None
+    # v1.3: True when discovery paired projector_path with this model from
+    # matching GGUF metadata (rather than the user choosing it).
+    projector_auto: bool = False
+    # Transformer layer count from the GGUF header, when readable.
+    block_count: int | None = None
+    # general.name from the GGUF header; used to pair vision projectors.
+    gguf_name: str | None = None
+    # Inference engine id from settings.toml [engines]; None uses the
+    # service's own llama-server (the default engine).
+    engine: str | None = None
+    # "manual" (fixed GPU layers) or "fit" (llama.cpp fits layers to free VRAM).
+    gpu_strategy: str | None = None
+    fit_target_mib: int | None = None
+    threads: int | None = None
+    threads_batch: int | None = None
+    # Further llama-server arguments, passed as separate process arguments.
+    extra_args: tuple[str, ...] = ()
 
     @property
     def split(self) -> bool:
         return self.expected_shards > 1
+
+
+# Engine id that always means "the service's own llama-server".
+DEFAULT_ENGINE_ID = "default"
+
+
+@dataclass(frozen=True)
+class EngineConfig:
+    """One llama.cpp installation that models can be launched with."""
+
+    id: str
+    display_name: str
+    executable: Path
+    cwd: Path
 
 
 @dataclass(frozen=True)

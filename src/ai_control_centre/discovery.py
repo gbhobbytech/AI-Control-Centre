@@ -39,6 +39,8 @@ LLAMA_CPP_ROOTS: tuple[str, ...] = (
     "projects/llama.cpp",
     "/opt/llama.cpp",
 )
+# Other builds kept beside a conventional folder, e.g. llama.cpp-qwen4.
+LLAMA_CPP_PREFIXES: tuple[str, ...] = ("llama.cpp", "llama-cpp", "llama_cpp")
 # Where llama-server sits inside a llama.cpp folder.
 LLAMA_SERVER_LAYOUTS: tuple[str, ...] = (
     "build/bin/llama-server",
@@ -224,10 +226,7 @@ def find_llama_cpp(
             if candidate.is_file():
                 found.append(validate_llama_executable(candidate, SOURCE_PATH, home))
 
-    for entry in LLAMA_CPP_ROOTS:
-        root = _candidate_root(entry, home)
-        if not root.is_dir():
-            continue
+    for root in _llama_cpp_folders(home):
         for layout in LLAMA_SERVER_LAYOUTS:
             candidate = root / layout
             if candidate.is_file():
@@ -235,6 +234,34 @@ def find_llama_cpp(
                 break
 
     return _mark_recommended(_dedupe(found))
+
+
+def _llama_cpp_folders(home: Path | None) -> list[Path]:
+    """Conventional llama.cpp folders, plus differently named copies beside them.
+
+    Several builds are often kept side by side, for example llama.cpp and
+    llama.cpp-qwen4 for a newer model family. Each conventional folder's
+    parent is checked for other folders whose name starts with llama.cpp,
+    llama-cpp or llama_cpp. Only one level is looked at.
+    """
+    folders: list[Path] = []
+    for entry in LLAMA_CPP_ROOTS:
+        root = _candidate_root(entry, home)
+        if root.is_dir():
+            folders.append(root)
+        try:
+            siblings = sorted(root.parent.iterdir()) if root.parent.is_dir() else []
+        except OSError:
+            siblings = []
+        for sibling in siblings:
+            name = sibling.name.lower()
+            if sibling != root and name.startswith(LLAMA_CPP_PREFIXES) and sibling.is_dir():
+                folders.append(sibling)
+    unique: list[Path] = []
+    for folder in folders:
+        if not any(_same_place(folder, seen) for seen in unique):
+            unique.append(folder)
+    return unique
 
 
 # --- ComfyUI -------------------------------------------------------------------
@@ -400,11 +427,14 @@ def discover_installations(
     *,
     home: Path | None = None,
     path_env: str | None = None,
+    engines: Mapping[str, object] | None = None,
 ) -> DiscoveryReport:
     services = services or {}
+    configured = configured_llama_executables(services)
+    configured += [engine.executable for engine in (engines or {}).values()]
     return DiscoveryReport(
         llama_cpp=tuple(
-            find_llama_cpp(home=home, configured=configured_llama_executables(services), path_env=path_env)
+            find_llama_cpp(home=home, configured=configured, path_env=path_env)
         ),
         comfyui=tuple(find_comfyui(home=home, configured=configured_comfyui(services))),
     )

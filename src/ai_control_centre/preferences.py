@@ -314,6 +314,15 @@ def keep_current_setup(config_dir: Path) -> dict[str, bool]:
 
 
 def save_model_tuning(config_dir: Path, model: ModelConfig, values: Mapping, source: str = "manual") -> None:
+    """Save a model's launch settings to models.toml.
+
+    values holds the tuning fields and, optionally, the model's inference
+    engine ("engine": id, or None/"default" for the service's own program),
+    "vision" and a hand-chosen "projector_path" (None keeps the projector
+    found automatically). Optional settings left at "Auto" are removed so
+    llama.cpp's own defaults apply.
+    """
+    from .domain import DEFAULT_ENGINE_ID
     from .tuning import CURRENT_TUNING_SCHEMA, validate_values
     clean = validate_values(values)
     path = config_dir / "models.toml"
@@ -321,10 +330,43 @@ def save_model_tuning(config_dir: Path, model: ModelConfig, values: Mapping, sou
     table = data.setdefault("models", {}).setdefault(model.id, {})
     table.setdefault("display_name", model.display_name)
     table.setdefault("path", str(model.path))
-    table.update(clean)
+    for key, value in clean.items():
+        if value is None or value == ():
+            table.pop(key, None)
+        else:
+            table[key] = list(value) if isinstance(value, tuple) else value
+    if "engine" in values:
+        engine = values["engine"]
+        if engine in (None, "", DEFAULT_ENGINE_ID):
+            table.pop("engine", None)
+        else:
+            table["engine"] = str(engine)
+    if "vision" in values:
+        table["vision"] = bool(values["vision"])
+    if "projector_path" in values:
+        projector = values["projector_path"]
+        if projector:
+            table["projector_path"] = str(projector)
+        else:
+            table.pop("projector_path", None)
     table["tuning_reviewed"] = True
     table["tuning_source"] = source
     table["tuning_schema_version"] = CURRENT_TUNING_SCHEMA
+    write_toml_atomic(path, data)
+
+
+def save_engine(config_dir: Path, engine) -> None:
+    """Add or update one [engines.<id>] table in settings.toml."""
+    path = config_dir / "settings.toml"
+    data = _load_toml(path)
+    engines = data.get("engines")
+    engines = dict(engines) if isinstance(engines, dict) else {}
+    engines[engine.id] = {
+        "display_name": engine.display_name,
+        "executable": str(engine.executable),
+        "cwd": str(engine.cwd),
+    }
+    data["engines"] = engines
     write_toml_atomic(path, data)
 
 

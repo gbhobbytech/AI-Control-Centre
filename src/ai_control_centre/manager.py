@@ -3,16 +3,32 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from pathlib import Path
 
 from .config import AppConfig, profile_base_services
+from .health import served_model_paths
 from .docker_service import DockerService
 from .domain import DockerServiceConfig, ProcessServiceConfig, TerminalServiceConfig, ServiceState
 from .models import render_model_args, smallest_complete_model
 from .process_service import ProcessService
 from .terminal_service import TerminalService
 from .runtime import RuntimeStore, command_hash
-from .tuning import apply_values, is_llama_service, model_values
+from .engines import EngineError, engine_capabilities, resolve_engine, with_engine
+from .tuning import (
+    EngineSupportError,
+    SupportingFileMissing,
+    build_llama_args,
+    is_llama_service,
+    model_values,
+)
 from .service_base import ServiceController, ServiceStatus
+
+def _resolved(path: Path) -> str:
+    try:
+        return str(path.expanduser().resolve())
+    except OSError:
+        return str(path)
+
 
 _ACTIVE_STATES = {
     ServiceState.READY,
@@ -45,6 +61,14 @@ class SwitchPlan:
         return bool(self.external)
 
     def describe(self) -> str:
+        if self.blocked and self.reason == "model":
+            names = ", ".join(self.external)
+            return (
+                f"{names} is already running, started outside AI Control Centre, with a different or unknown model. "
+                "AI Control Centre will not stop programs it did not start. "
+                "Close it yourself and try again, or keep using it as it is: for Agent, choose Harness only, "
+                "and the agent can still reach it through its own provider settings."
+            )
         if self.blocked:
             names = ", ".join(self.external)
             return (
@@ -128,6 +152,20 @@ class ServiceManager:
         record = self.runtime_store.load_process(service_id)
         return record.model_id if record is not None else None
 
+    def external_serves_model(self, service_id: str, model_id: str | None) -> bool:
+        """True when an externally started server on this service's port serves model_id's file.
+
+        Lets a task use a llama-server the user started themselves, without
+        restarting it, when it already has the right model loaded. Launch
+        settings of an external server cannot be checked and are not.
+        """
+        config = self.config.services.get(service_id)
+        model = self.config.models.get(model_id) if model_id else None
+        if model is None or config is None or config.health is None:
+            return False
+        wanted = {_resolved(model.path)}
+        return any(_resolved(Path(path)) in wanted for path in served_model_paths(config.health.url))
+
     def running_launch_mode(self, service_id: str) -> str | None:
         record = self.runtime_store.load_process(service_id)
         return record.launch_mode if record is not None else None
@@ -205,6 +243,13 @@ class ServiceManager:
                 f"Review launch settings for '{model.display_name}' under Preferences > Settings > Model tuning before starting. "
                 "Choose values for this computer, or import them from a running local server."
             )
+        if is_llama_service(config):
+            # The model may run with a different llama.cpp installation.
+            try:
+                engine = resolve_engine(config, model, self.config.settings.engines)
+            except EngineError as exc:
+                raise RuntimeError(str(exc)) from None
+            config = with_engine(config, engine)
         render_model = replace(model, **model_values(model)) if main_llama else model
         try:
             rendered_args = render_model_args(config.args, render_model, config.model_defaults)
@@ -213,7 +258,10 @@ class ServiceManager:
 
         health = config.health
         if main_llama:
-            rendered_args = apply_values(rendered_args, model)
+            try:
+                rendered_args = build_llama_args(rendered_args, model, engine_capabilities(engine))
+            except (EngineSupportError, SupportingFileMissing, ValueError) as exc:
+                raise RuntimeError(str(exc)) from None
             if health is not None and model.startup_timeout_seconds is not None:
                 health = replace(health, startup_timeout=model.startup_timeout_seconds)
 
@@ -441,6 +489,9 @@ class ServiceManager:
 
         for service_id in model_services:
             status = self.get(service_id).status()
+            if status.state == ServiceState.EXTERNAL and self.external_serves_model(service_id, requested_model):
+                # Already serving the requested model: use it as it is.
+                continue
             if status.state == ServiceState.EXTERNAL:
                 raise ModelChangeError(
                     f"{self.config.services[service_id].display_name} is externally started; "
