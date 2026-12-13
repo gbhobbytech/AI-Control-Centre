@@ -122,3 +122,21 @@ def test_busy_port_is_refused_without_starting_a_duplicate(tmp_path: Path):
         assert store.load_process("dummy") is None
     finally:
         blocker.close()
+
+
+def test_stopped_child_is_reaped_not_left_as_a_zombie(tmp_path):
+    import sys
+    from pathlib import Path
+
+    from ai_control_centre.domain import ProcessServiceConfig, ServiceState
+    from ai_control_centre.process_service import ProcessService
+    from ai_control_centre.runtime import RuntimeStore
+
+    config = ProcessServiceConfig(
+        id="sleeper", display_name="Sleeper", executable=Path(sys.executable),
+        args=("-c", "import time; time.sleep(60)"), cwd=tmp_path, stop_timeout=3,
+    )
+    service = ProcessService(config, RuntimeStore(tmp_path / "run"), tmp_path / "logs")
+    pid = service.start().pid
+    assert service.stop().state == ServiceState.STOPPED
+    assert not Path(f"/proc/{pid}").exists()

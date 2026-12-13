@@ -24,6 +24,24 @@ from .runtime import (
 from .service_base import ServiceStatus
 
 
+def _reap(pid: int, wait: float = 0.0) -> None:
+    """Collect a stopped child's exit status so it does not linger as a zombie.
+
+    Only affects processes this program started in this session; anything
+    else raises ChildProcessError and is ignored. A process that is still
+    exiting becomes collectable a moment later, so wait briefly when asked.
+    """
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            done, _status = os.waitpid(pid, os.WNOHANG)
+        except (ChildProcessError, OSError):
+            return
+        if done == pid or time.monotonic() >= deadline:
+            return
+        time.sleep(0.01)
+
+
 class ProcessService:
     def __init__(
         self,
@@ -272,7 +290,9 @@ class ProcessService:
         os.killpg(record.pgid, signal.SIGTERM)
         deadline = time.monotonic() + self.config.stop_timeout
         while time.monotonic() < deadline:
+            _reap(record.pid)
             if not record_matches_process(record):
+                _reap(record.pid, wait=0.5)
                 self.runtime_store.delete(self.config.id)
                 return ServiceStatus(ServiceState.STOPPED, "stopped gracefully")
             time.sleep(0.1)
@@ -280,7 +300,9 @@ class ProcessService:
         os.killpg(record.pgid, signal.SIGKILL)
         hard_deadline = time.monotonic() + 2.0
         while time.monotonic() < hard_deadline:
+            _reap(record.pid)
             if not record_matches_process(record):
+                _reap(record.pid, wait=0.5)
                 self.runtime_store.delete(self.config.id)
                 return ServiceStatus(ServiceState.STOPPED, "forced stop after graceful timeout")
             time.sleep(0.1)
