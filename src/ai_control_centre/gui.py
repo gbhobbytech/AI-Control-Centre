@@ -290,8 +290,8 @@ class ControlCentreWindow(tk.Tk):
             "Start the local llama.cpp server with the Agent model first, wait until it is ready, "
             "then start the agent. The agent can use it alongside its other providers.",
         )
-        ttk.Label(self.agent_row, textvariable=self.agent_hint_var, style="Muted.TLabel", wraplength=640).grid(
-            row=0, column=4, sticky="e", padx=(16, 0)
+        ttk.Label(self.agent_row, textvariable=self.agent_hint_var, style="Muted.TLabel", wraplength=900).grid(
+            row=0, column=4, sticky="w", padx=(24, 0)
         )
         self.agent_row.grid_remove()
 

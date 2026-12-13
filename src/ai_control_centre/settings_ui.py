@@ -494,7 +494,7 @@ class SettingsWindow(tk.Toplevel):
         self.harness_menu = HarnessMenu(parent, self.harness_var)
         self.harness_menu.grid(row=5, column=1, columnspan=2, sticky="ew", pady=6)
         self.harness_menu.set_harnesses(self.state_data.harnesses, self.state_data.agent_harness, allow_none=True)
-        ttk.Label(parent, text="The harness supplies the agent runtime/interface. Unless it manages its own model, the Agent task uses the selected LLM.", style="Muted.TLabel", wraplength=620).grid(row=6, column=0, columnspan=3, sticky="w", pady=(2, 0))
+        ttk.Label(parent, text="The harness supplies the agent's runtime and interface. With local inference, Agent uses the model chosen above.", style="Muted.TLabel", wraplength=620).grid(row=6, column=0, columnspan=3, sticky="w", pady=(2, 0))
         self.agent_model_note = ttk.Label(parent, text=NO_LOCAL_MODEL_NOTE, style="Muted.TLabel", wraplength=620)
         self.agent_model_note.grid(row=7, column=0, columnspan=3, sticky="w", pady=(2, 0))
         ttk.Label(parent, text="Agent starts as").grid(row=8, column=0, sticky="nw", pady=(10, 6), padx=(0, 12))
@@ -1385,6 +1385,12 @@ class SetupWizard(tk.Toplevel):
         actions.grid(row=len(options) + 2, column=0, sticky="w", pady=(8, 0))
         if kind == "llama":
             ttk.Button(actions, text="Browse for llama-server…", command=self._browse_llama).pack(side="left")
+            ttk.Label(
+                box,
+                text="The chosen llama-server is the default for every model. Another installation can be "
+                     "chosen for individual models in Model tuning.",
+                style="Muted.TLabel", wraplength=700,
+            ).grid(row=len(options) + 3, column=0, sticky="w", pady=(8, 0))
         else:
             ttk.Button(actions, text="Browse for ComfyUI folder…", command=self._browse_comfyui).pack(side="left")
             ttk.Button(actions, text="Choose Python…", command=self._browse_comfyui_python).pack(side="left", padx=8)

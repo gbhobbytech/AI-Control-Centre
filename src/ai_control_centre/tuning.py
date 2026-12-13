@@ -432,6 +432,10 @@ def parse_launch(args: Sequence[str]) -> tuple[str | None, dict[str, object]]:
     """Import only recognised fields; do not expose the full command or environment."""
     lookup = {alias: key for key, aliases in FLAGS.items() for alias in aliases}
     lookup.update({'-m': 'path', '--model': 'path'})
+    # v1.3 settings: threads, automatic fitting and the vision projector.
+    lookup.update({alias: key for key in ('fit_target_mib', 'threads', 'threads_batch') for alias in EXTENDED_FLAGS[key]})
+    lookup.update({alias: 'gpu_strategy' for alias in EXTENDED_FLAGS['fit']})
+    lookup.update({alias: 'projector_path' for alias in EXTENDED_FLAGS['projector']})
     values = {}
     index = 0
     while index < len(args):
@@ -444,14 +448,16 @@ def parse_launch(args: Sequence[str]) -> tuple[str | None, dict[str, object]]:
             elif index + 1 < len(args) and (not args[index + 1].startswith('-') or args[index + 1].lstrip('-').isdigit()):
                 index += 1
                 value = args[index]
-            elif key == 'flash_attention':
-                value = 'on'
+            elif key in ('flash_attention', 'gpu_strategy'):
+                value = 'on'  # a bare --flash-attn or --fit switch
             else:
                 index += 1
                 continue
             values[key] = value
         index += 1
     path = values.pop('path', None)
+    if 'gpu_strategy' in values:
+        values['gpu_strategy'] = 'fit' if str(values['gpu_strategy']).lower() in ('on', 'true', '1') else 'manual'
     return path, values
 
 
