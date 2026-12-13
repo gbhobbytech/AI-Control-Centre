@@ -32,7 +32,7 @@ from .setup_flow import (
     SetupError,
     SetupSession,
 )
-from .theme import DEFAULT_APPEARANCE, style_classic, validate_appearance
+from .theme import APPEARANCE_MODES, DEFAULT_APPEARANCE, style_classic, validate_appearance
 from .tuning_ui import ModelTuningPanel, ModelTuningWindow
 from .ui_utils import HoverTip, ScrollableFrame, fit_window_to_screen
 
@@ -1011,14 +1011,16 @@ class SettingsWindow(tk.Toplevel):
         ttk.Label(frame, text='gbhobbytech', font='AppHeading').grid(row=0, column=0, columnspan=3, sticky='w')
         ttk.Label(frame, text='Default deep blue and copper palette with graphite text and clean panel surfaces.', style='Muted.TLabel').grid(row=1, column=0, columnspan=3, sticky='w', pady=(4, 18))
         ttk.Label(frame, text='Appearance').grid(row=2, column=0, sticky='w', padx=(0, 16))
-        ttk.OptionMenu(frame, self.appearance_vars['mode'], self.appearance_vars['mode'].get(), 'light', 'dark').grid(row=2, column=1, sticky='w', pady=8)
+        ttk.OptionMenu(frame, self.appearance_vars['mode'], self.appearance_vars['mode'].get(), *APPEARANCE_MODES).grid(row=2, column=1, sticky='w', pady=8)
         for row, key, title in ((3, 'primary', 'Primary colour'), (4, 'accent', 'Accent colour')):
             ttk.Label(frame, text=title).grid(row=row, column=0, sticky='w')
             ttk.Entry(frame, textvariable=self.appearance_vars[key]).grid(row=row, column=1, sticky='ew', pady=8)
             ttk.Button(frame, text='Choose…', command=lambda k=key: self._pick_colour(k)).grid(row=row, column=2, padx=10)
         ttk.Label(frame, text='Text size (points)').grid(row=5, column=0, sticky='w')
         ttk.Spinbox(frame, from_=9, to=14, textvariable=self.appearance_vars['font_size'], width=8).grid(row=5, column=1, sticky='w', pady=8)
-        ttk.Label(frame, text='Aptos is used when installed; otherwise the app uses an available Linux font.\nColour changes apply across the main window, settings and text editors.', wraplength=720, style='Muted.TLabel').grid(row=6, column=0, columnspan=3, sticky='w', pady=18)
+        ttk.Label(frame, text='Uses the Enlighten UI design system. "system" follows your desktop\'s light or dark setting. '
+                 'The font is chosen by Enlighten UI from those installed (Aptos, Noto Sans or DejaVu Sans on most Linux desktops).\n'
+                 'Colour changes apply across the main window, settings and text editors.', wraplength=720, style='Muted.TLabel').grid(row=6, column=0, columnspan=3, sticky='w', pady=18)
         controls = ttk.Frame(frame)
         controls.grid(row=7, column=0, columnspan=3, sticky='w')
         ttk.Button(controls, text='Apply and save appearance', style='Primary.TButton', command=self._save_appearance).pack(side='left')
@@ -1327,8 +1329,12 @@ class SetupWizard(tk.Toplevel):
 
     # --- Step 2: software -----------------------------------------------------------
 
-    def _page_software(self, p) -> None:
+    def _page_software(self, page) -> None:
         draft = self.session.draft
+        # Scrolls when several installations are found or the window is short.
+        scroller = ScrollableFrame(page)
+        scroller.pack(fill="both", expand=True)
+        p = scroller.body
         p.columnconfigure(0, weight=1)
         ttk.Label(p, text="Software found on this computer", font=("TkDefaultFont", 12, "bold")).grid(row=0, column=0, sticky="w")
         ttk.Label(p, text="Discovery only looks at files; nothing is started or installed. Choose an entry, or browse to your own.", style="Muted.TLabel", wraplength=760).grid(row=1, column=0, sticky="w", pady=(2, 10))

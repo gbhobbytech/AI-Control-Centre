@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ai-control-centre"
-version = "1.2.0"
+version = "1.3.0"
 description = "Task-oriented Linux control panel for user-configured local AI services"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -28,4 +28,4 @@ package-dir = {"" = "src"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-ai_control_centre = ["presets/*.toml"]
+ai_control_centre = ["presets/*.toml", "_vendor/*.toml"]

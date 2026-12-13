@@ -85,6 +85,13 @@ preflight() {
         failed=1
     fi
 
+    # The Enlighten UI design library ships inside the source tree (pinned in
+    # src/ai_control_centre/_vendor/enlighten_ui.toml), so no download is needed.
+    if [[ ! -f "${SOURCE_DIR}/src/ai_control_centre/_vendor/enlighten_ui/__init__.py" ]]; then
+        echo "ERROR: the bundled Enlighten UI library is missing from the source tree."
+        failed=1
+    fi
+
     if [[ ! -f "${SOURCE_DIR}/assets/icons/ai-control-centre-256.png" ]]; then
         echo "ERROR: the application icon is missing from the source tree."
         failed=1
