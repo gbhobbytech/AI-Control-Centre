@@ -259,7 +259,9 @@ def test_setup_wizard_offers_the_new_buttons_and_stages_the_agent(root, home, tm
     assert [a.service_id for a in wizard.session.draft.pending_agents] == ["opencode"]
     assert wizard.harness_menu.selected_id() == "opencode"
     assert str(wizard.task_menus["agent"].listbox.cget("state")) == "disabled"
-    assert not any("missing" in issue.message for issue in wizard.session.issues())
+    # The staged agent's service is not "missing" even though it is not saved yet.
+    # (Other issues, such as llama.cpp or models absent from the test home, are unrelated.)
+    assert not any("harness has missing" in issue.message for issue in wizard.session.issues())
     assert "opencode" not in (config_dir / "services.toml").read_text(encoding="utf-8")  # nothing saved yet
     wizard.destroy()
 
