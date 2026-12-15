@@ -4,7 +4,7 @@ Notable changes to AI Control Centre are recorded here.
 
 This file is intentionally concise. Detailed implementation history remains available in the Git commit log.
 
-## 1.3.0 (in development)
+## 1.3.0
 
 - Optional task environments, including Image with ComfyUI, and a Setup Wizard rebuilt around them.
 - Agent onboarding: Add an Agent finds installed agent tools (OpenCode, DeepSeek Harness) and adds them.

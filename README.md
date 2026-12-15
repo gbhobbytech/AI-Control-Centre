@@ -2,7 +2,7 @@
 
 A lightweight Linux control panel for running local AI services without manually managing processes, ports, models and GPU resources.
 
-**Current release: 1.2.0** - version 1.3.0 is in development on the `feature/v1.3.0` branch.
+**Current release: 1.3.0**
 
 ![AI Control Centre main window](assets/screenshots/main-window.png)
 

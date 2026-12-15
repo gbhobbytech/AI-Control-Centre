@@ -76,6 +76,11 @@ def image_setup(tmp_path: Path):
     _install_fake_comfyui(home)
     config_dir = tmp_path / "config"
     shutil.copytree(ROOT / "packaging" / "default-config", config_dir)
+    # The starter llama.cpp service uses port 8080. A real llama-server there on
+    # the developer's machine would count as a running GPU workload, so give
+    # the test copy a port nothing else uses.
+    services = config_dir / "services.toml"
+    services.write_text(services.read_text(encoding="utf-8").replace("8080", str(_free_port())), encoding="utf-8")
     settings = config_dir / "settings.toml"
     with settings.open("rb") as fh:
         data = tomllib.load(fh)
