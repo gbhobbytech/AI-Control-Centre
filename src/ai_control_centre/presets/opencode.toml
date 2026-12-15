@@ -1,0 +1,52 @@
+# OpenCode agent preset.
+#
+# OpenCode runs in a terminal window. Its models and providers (local or
+# online) are set up inside OpenCode itself; AI Control Centre never reads or
+# changes OpenCode's configuration, provider definitions or credentials.
+#
+# The Agent task can start OpenCode on its own ("Harness only") or start the
+# local llama.cpp server first ("Harness + local inference"). This preset
+# starts as Harness only; the choice is on the main window.
+#
+# OpenCode's terminal interface connects to OpenCode's own background server,
+# which runs in its own session. AI Control Centre tracks and stops only the
+# terminal interface it opened, never that background server.
+#
+# {preset.NAME} values are filled in when the preset is applied.
+
+[preset]
+id = "opencode"
+display_name = "OpenCode"
+description = "OpenCode terminal agent. Uses the providers set up inside OpenCode, optionally with the local model."
+version = 1
+service_id = "opencode"
+
+[preset.variables.executable]
+description = "Path to the opencode program"
+kind = "path"
+
+[preset.variables.workspace]
+description = "Folder OpenCode starts in"
+kind = "path"
+
+[agent]
+launch = "terminal"
+uses_local_model = false
+summary = "A coding agent that opens in a terminal window. It uses the models and providers set up inside OpenCode, and can also use the local model."
+executable_names = ["opencode"]
+search_paths = ["~/.opencode/bin", "~/.local/bin", "~/.npm-global/bin", "~/.bun/bin", "/usr/local/bin", "/home/linuxbrew/.linuxbrew/bin"]
+install_command = "curl -fsSL https://opencode.ai/install | bash"
+install_hint = "Install this once yourself; AI Control Centre never downloads software. See opencode.ai for other install methods (npm, bun, Homebrew). Connect models inside OpenCode with /connect."
+warnings = [
+  "OpenCode can run commands and change files in the folder it starts in. Choose that folder carefully.",
+  "If you connect OpenCode to an online service, that is configured and billed inside OpenCode, not by AI Control Centre.",
+]
+
+[service]
+display_name = "OpenCode"
+type = "terminal"
+executable = "{preset.executable}"
+cwd = "{preset.workspace}"
+args = []
+stop_timeout = 10
+gpu = false

@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import os
 import tomllib
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import urlparse
 
 from .domain import (
+    DEFAULT_ENGINE_ID,
     DockerServiceConfig,
+    EngineConfig,
     HealthCheckConfig,
     HarnessConfig,
     ModelConfig,
@@ -17,12 +20,19 @@ from .domain import (
     ProfileConfig,
     PromptWorkshopConfig,
     ServiceConfig,
+    SetupState,
+    TASK_IDS,
 )
+from .gguf import ROLE_MODEL, classify_gguf, read_gguf_info
 from .models import discover_models
-from .tuning import CURRENT_TUNING_SCHEMA
+from .tuning import CURRENT_TUNING_SCHEMA, GPU_STRATEGIES
 
 
-CURRENT_SETUP_SCHEMA = 2
+# Schema 3 (v1.3.0) records which task environments the user runs.
+CURRENT_SETUP_SCHEMA = 3
+# Setups completed with these earlier wizards stay usable without changes.
+# The user is offered a review rather than being forced through setup again.
+UPGRADE_REVIEW_SETUP_SCHEMAS = frozenset({2})
 
 
 class ConfigError(ValueError):
@@ -89,6 +99,24 @@ class Settings:
     setup_schema_version: int = 0
     prompt_workshop: PromptWorkshopConfig = field(default_factory=PromptWorkshopConfig)
     appearance: dict = field(default_factory=dict)
+    setup_state: SetupState = SetupState.INCOMPLETE
+    # Which task environments the user intends to run. When settings.toml has
+    # no [environments] table (every v1.2 configuration) this is inferred from
+    # the configured profiles by load_app_config().
+    environments: Mapping[str, bool] = field(default_factory=dict)
+    environments_explicit: bool = False
+    # Fingerprint of the "needs attention" problems the user dismissed.
+    dismissed_attention: str | None = None
+    # Additional llama.cpp installations ([engines.<id>]). Models choose one
+    # with `engine = "<id>"`; without that they use the service's own program.
+    engines: Mapping[str, EngineConfig] = field(default_factory=dict)
+
+    @property
+    def setup_review_pending(self) -> bool:
+        return self.setup_state == SetupState.UPGRADE_REVIEW
+
+    def environment_enabled(self, task_id: str) -> bool:
+        return bool(self.environments.get(task_id, False))
 
 
 @dataclass(frozen=True)
@@ -146,7 +174,16 @@ def load_settings(path: Path) -> Settings:
     if not isinstance(setup_raw, dict):
         raise ConfigError("[setup] must be a table")
     setup_schema_version = int(setup_raw.get("schema_version", 0) or 0)
-    setup_completed = bool(setup_raw.get("completed", False)) and setup_schema_version == CURRENT_SETUP_SCHEMA
+    setup_marked_complete = bool(setup_raw.get("completed", False))
+    if setup_marked_complete and setup_schema_version == CURRENT_SETUP_SCHEMA:
+        setup_state = SetupState.COMPLETE
+    elif setup_marked_complete and setup_schema_version in UPGRADE_REVIEW_SETUP_SCHEMAS:
+        setup_state = SetupState.UPGRADE_REVIEW
+    else:
+        setup_state = SetupState.INCOMPLETE
+    setup_completed = setup_state != SetupState.INCOMPLETE
+
+    environments, environments_explicit = _load_environments(data.get("environments"))
 
     prompt_raw = data.get("prompt_workshop", {})
     if prompt_raw is None:
@@ -241,7 +278,69 @@ def load_settings(path: Path) -> Settings:
         setup_schema_version=setup_schema_version,
         prompt_workshop=prompt_workshop,
         appearance=_load_appearance(data.get("appearance", {})),
+        setup_state=setup_state,
+        environments=environments,
+        environments_explicit=environments_explicit,
+        dismissed_attention=_load_dismissed_attention(data.get("ui")),
+        engines=_load_engines(data.get("engines")),
     )
+
+
+def engine_working_directory(executable: Path) -> Path:
+    """The llama.cpp folder for build/bin/llama-server, else the program's folder."""
+    folder = executable.parent
+    if folder.name == "bin" and folder.parent.name == "build":
+        return folder.parent.parent
+    return folder
+
+
+def _load_engines(raw: Any) -> dict[str, EngineConfig]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ConfigError("[engines] must be a table of inference engines")
+    engines: dict[str, EngineConfig] = {}
+    for engine_id, table in raw.items():
+        context = f"[engines.{engine_id}]"
+        if engine_id == DEFAULT_ENGINE_ID:
+            raise ConfigError(f"{context}: '{DEFAULT_ENGINE_ID}' is reserved for the service's own llama-server")
+        if not isinstance(table, dict):
+            raise ConfigError(f"{context} must be a table")
+        executable = Path(_expand(_require_str(table, "executable", context)))
+        cwd_raw = _optional_str(table, "cwd", context)
+        cwd = Path(_expand(cwd_raw)) if cwd_raw else engine_working_directory(executable)
+        display_name = _optional_str(table, "display_name", context) or engine_id
+        engines[engine_id] = EngineConfig(engine_id, display_name, executable, cwd)
+    return engines
+
+
+def _load_dismissed_attention(raw: Any) -> str | None:
+    if not isinstance(raw, dict):
+        return None
+    value = raw.get("dismissed_attention")
+    return value if isinstance(value, str) and value else None
+
+
+def _load_environments(raw: Any) -> tuple[dict[str, bool], bool]:
+    """Parse the optional [environments] table.
+
+    Returns the selections and whether the table was present. A task missing
+    from a present table is disabled. Unknown keys are ignored so a newer
+    configuration still loads in this version.
+    """
+    if raw is None:
+        return {}, False
+    if not isinstance(raw, dict):
+        raise ConfigError("[environments] must be a table of true/false values")
+    environments: dict[str, bool] = {}
+    for task_id in TASK_IDS:
+        value = raw.get(task_id, False)
+        if not isinstance(value, bool):
+            raise ConfigError(
+                f"[environments]: '{task_id}' must be true or false, not {value!r}"
+            )
+        environments[task_id] = value
+    return environments, True
 
 
 def _load_appearance(raw) -> dict:
@@ -338,8 +437,15 @@ def load_services(path: Path) -> dict[str, ServiceConfig]:
                     )
                 model_defaults[key] = str(value)
 
+            open_url_from_log = raw.get("open_url_from_log", False)
+            if not isinstance(open_url_from_log, bool):
+                raise ConfigError(f"service '{service_id}': open_url_from_log must be true or false")
+            if open_url_from_log and not common.get("open_url"):
+                raise ConfigError(f"service '{service_id}': open_url_from_log needs an open_url")
+
             process_kwargs = dict(
                 **common,
+                open_url_from_log=open_url_from_log,
                 executable=executable,
                 args=args,
                 cwd=cwd,
@@ -496,10 +602,30 @@ def load_models(path: Path, roots: tuple[Path, ...]) -> dict[str, ModelConfig]:
         else:
             models.pop(base.id, None)
 
+        if not base.discovered and configured_path.is_file():
+            # A configured entry must still be a model, not a supporting file.
+            role, reason = classify_gguf(configured_path, read_gguf_info(configured_path))
+            if role != ROLE_MODEL:
+                base = replace(
+                    base,
+                    complete=False,
+                    warning=f"{configured_path.name} is {reason}, not a model that can run on its own",
+                )
+
         projector_raw = _optional_str(raw, "projector_path", context)
         projector = (
             Path(_expand(projector_raw)) if projector_raw else base.projector_path
         )
+        projector_auto = base.projector_auto and not projector_raw
+        if "vision" in raw and not isinstance(raw["vision"], bool):
+            raise ConfigError(f"{context}: 'vision' must be true or false")
+
+        extra_args_raw = raw.get("extra_args", [])
+        if not isinstance(extra_args_raw, list) or not all(isinstance(item, str) for item in extra_args_raw):
+            raise ConfigError(f"{context}: 'extra_args' must be an array of strings")
+        gpu_strategy = _optional_str(raw, "gpu_strategy", context)
+        if gpu_strategy is not None and gpu_strategy not in GPU_STRATEGIES:
+            raise ConfigError(f"{context}: 'gpu_strategy' must be one of: {', '.join(GPU_STRATEGIES)}")
 
         display_name = raw.get("display_name", base.display_name)
         if not isinstance(display_name, str) or not display_name.strip():
@@ -528,7 +654,8 @@ def load_models(path: Path, roots: tuple[Path, ...]) -> dict[str, ModelConfig]:
             or base.cache_type_k,
             cache_type_v=_optional_str(raw, "cache_type_v", context)
             or base.cache_type_v,
-            vision=bool(raw.get("vision", base.vision)),
+            # A projector chosen by hand implies vision unless vision is set.
+            vision=raw["vision"] if "vision" in raw else (True if projector_raw else base.vision),
             projector_path=projector,
             estimated_vram_mib=_optional_int(raw, "estimated_vram_mib", context)
             if "estimated_vram_mib" in raw
@@ -541,6 +668,13 @@ def load_models(path: Path, roots: tuple[Path, ...]) -> dict[str, ModelConfig]:
             flash_attention=_optional_str(raw, "flash_attention", context),
             max_output_tokens=_optional_int(raw, "max_output_tokens", context),
             startup_timeout_seconds=_optional_int(raw, "startup_timeout_seconds", context),
+            projector_auto=projector_auto,
+            engine=_optional_str(raw, "engine", context),
+            gpu_strategy=gpu_strategy,
+            fit_target_mib=_optional_int(raw, "fit_target_mib", context),
+            threads=_optional_int(raw, "threads", context),
+            threads_batch=_optional_int(raw, "threads_batch", context),
+            extra_args=tuple(extra_args_raw),
         )
 
     from .tuning import model_values, validate_values
@@ -604,10 +738,14 @@ def load_harnesses(path: Path, services: dict[str, ServiceConfig]) -> dict[str, 
         open_service = _optional_str(raw, "open_service", context)
         if open_service is not None and open_service not in harness_services:
             raise ConfigError(f"{context}: open_service must be one of the harness services")
+        uses_local_model = raw.get("uses_local_model", True)
+        if not isinstance(uses_local_model, bool):
+            raise ConfigError(f"{context}: 'uses_local_model' must be true or false")
         harnesses[harness_id] = HarnessConfig(
             id=harness_id,
             display_name=_require_str(raw, "display_name", context),
             services=harness_services,
+            uses_local_model=uses_local_model,
             open_service=open_service,
         )
     return harnesses
@@ -659,8 +797,9 @@ def load_profiles(
         selected_model = _optional_str(raw, "default_model", context)
         if selected_model is None:
             selected_model = _optional_str(raw, "selected_model", context)
-        if selected_model is not None and selected_model not in models:
-            raise ConfigError(f"{context}: unknown default_model '{selected_model}'")
+        # An unknown model is not a load error: the model file may have been
+        # moved or a model root removed. The profile keeps its selection so
+        # nothing is lost, and the task reports the missing model instead.
 
         profiles[profile_id] = ProfileConfig(
             id=profile_id,
@@ -674,11 +813,88 @@ def load_profiles(
     return profiles
 
 
+_T = TypeVar("_T")
+
+
+def _load_file(path: Path, loader: Callable[..., _T], *args: Any, required: bool = True) -> _T:
+    """Run a loader and make its errors name the file the user needs to fix."""
+    if required and not path.is_file():
+        raise ConfigError(
+            f"Configuration file not found: {path}. "
+            "Re-run the installer to create the starter configuration."
+        )
+    try:
+        return loader(path, *args)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"{path.name} is not valid TOML: {exc}") from exc
+    except ConfigError as exc:
+        raise ConfigError(f"{path.name}: {exc}") from exc
+
+
+def _service_closure(
+    roots: tuple[str, ...] | list[str], services: Mapping[str, ServiceConfig]
+) -> set[str]:
+    """Services in roots plus everything they depend on."""
+    seen: set[str] = set()
+    pending = list(roots)
+    while pending:
+        service_id = pending.pop()
+        if service_id in seen or service_id not in services:
+            continue
+        seen.add(service_id)
+        pending.extend(services[service_id].dependencies)
+    return seen
+
+
+def profile_base_services(
+    profile: ProfileConfig, harnesses: Mapping[str, HarnessConfig]
+) -> tuple[str, ...]:
+    """The profile's own services (normally the local LLM server).
+
+    A harness that manages its own model or provider (uses_local_model is
+    false) replaces them: only the harness's services start. The profile keeps
+    its base services in the configuration, so choosing a different harness
+    later brings the local model back.
+    """
+    harness = harnesses.get(profile.harness) if profile.harness else None
+    if harness is not None and not harness.uses_local_model:
+        return ()
+    return profile.services
+
+
+def environment_services(
+    profile: ProfileConfig,
+    services: Mapping[str, ServiceConfig],
+    harnesses: Mapping[str, HarnessConfig],
+) -> set[str]:
+    """Every service a task environment would start, including dependencies."""
+    roots = list(profile_base_services(profile, harnesses))
+    harness = harnesses.get(profile.harness) if profile.harness else None
+    if harness is not None:
+        roots.extend(harness.services)
+    return _service_closure(roots, services)
+
+
+def resolve_environments(
+    settings: Settings, profiles: Mapping[str, ProfileConfig]
+) -> dict[str, bool]:
+    """Selections from [environments], or inferred from profiles when absent.
+
+    Inference reproduces v1.2 behaviour: a task is offered when its profile
+    exists, and its availability then depends on configuration completeness.
+    """
+    if settings.environments_explicit:
+        return {task_id: bool(settings.environments.get(task_id, False)) for task_id in TASK_IDS}
+    return {task_id: task_id in profiles for task_id in TASK_IDS}
+
+
 def load_app_config(config_dir: Path) -> AppConfig:
-    settings = load_settings(config_dir / "settings.toml")
-    services = load_services(config_dir / "services.toml")
+    settings = _load_file(config_dir / "settings.toml", load_settings)
+    services = _load_file(config_dir / "services.toml", load_services)
     services = _apply_prompt_helper_settings(services, settings.prompt_workshop)
-    models = load_models(config_dir / "models.toml", settings.llm_model_roots)
+    models = _load_file(
+        config_dir / "models.toml", load_models, settings.llm_model_roots, required=False
+    )
 
     for service_id, service in services.items():
         if (
@@ -687,23 +903,41 @@ def load_app_config(config_dir: Path) -> AppConfig:
             and service.default_model not in models
         ):
             raise ConfigError(
-                f"service '{service_id}': unknown default_model '{service.default_model}'"
-            )
-        if (
-            isinstance(service, ProcessServiceConfig)
-            and service.uses_model
-            and service.default_model is None
-            and not models
-            and settings.setup_completed
-        ):
-            raise ConfigError(
-                f"service '{service_id}' uses model placeholders but no models are configured or discovered"
+                f"services.toml: service '{service_id}': unknown default_model '{service.default_model}'"
             )
 
     profile_path = config_dir / "profiles.toml"
-    harnesses = load_harnesses(profile_path, services)
-    profiles = load_profiles(profile_path, services, models, harnesses)
+    harnesses = _load_file(profile_path, load_harnesses, services, required=False)
+    profiles = _load_file(
+        profile_path, load_profiles, services, models, harnesses, required=False
+    )
+
+    environments = resolve_environments(settings, profiles)
+    settings = replace(settings, environments=environments)
     workshop = settings.prompt_workshop
+
+    # Only services that an enabled environment (or an enabled Prompt Helper)
+    # would start need a GGUF model. An Image-only setup has none to offer.
+    model_service_ids: set[str] = set()
+    for task_id, enabled in environments.items():
+        profile = profiles.get(task_id)
+        if enabled and profile is not None:
+            model_service_ids |= environment_services(profile, services, harnesses)
+    if workshop.enabled:
+        model_service_ids |= _service_closure([workshop.service], services)
+    if settings.setup_completed and not models:
+        for service_id in sorted(model_service_ids):
+            service = services[service_id]
+            if (
+                isinstance(service, ProcessServiceConfig)
+                and service.uses_model
+                and service.default_model is None
+            ):
+                raise ConfigError(
+                    f"service '{service_id}' uses model placeholders but no models are configured or discovered. "
+                    "Add a GGUF model folder in Settings, or turn off the environments that need a model."
+                )
+
     if workshop.enabled:
         if workshop.model_strategy == "manual":
             if workshop.preferred_model is None:
@@ -719,6 +953,10 @@ def load_app_config(config_dir: Path) -> AppConfig:
             ("agent_profile", workshop.agent_profile),
             ("image_profile", workshop.image_profile),
         ):
+            # Hand-off targets for a task environment that is turned off are
+            # not needed; the GUI reports that hand-off as unavailable.
+            if key != "startup_profile" and profile_id in TASK_IDS and not environments[profile_id]:
+                continue
             if profile_id not in profiles:
                 raise ConfigError(
                     f"[prompt_workshop]: {key} refers to unknown profile '{profile_id}'"

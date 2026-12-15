@@ -13,6 +13,7 @@ from ai_control_centre.service_base import ServiceStatus
 from ai_control_centre.theme import DEFAULT_APPEARANCE, contrast_text
 from ai_control_centre.tuning import (
     BASELINE,
+    EXTENDED_DEFAULTS,
     CONTEXT_TOKEN_STEPS,
     REPLY_TOKEN_STEPS,
     apply_values,
@@ -68,7 +69,8 @@ def test_nearest_step_and_display_preserve_custom_values_without_rewriting_them(
 
 def test_new_model_has_hardware_neutral_starting_values():
     model = ModelConfig(id='new', display_name='New', path=Path('/models/new.gguf'))
-    assert model_values(model) == BASELINE
+    # v1.3 settings start at their defaults: manual GPU layers, llama.cpp's own threads.
+    assert model_values(model) == {**BASELINE, **EXTENDED_DEFAULTS}
     assert not model.tuning_reviewed
 
 
@@ -84,7 +86,7 @@ def test_saved_tuning_preserves_metadata_and_unrelated_models(tmp_path):
     assert loaded[model.id].notes == 'keep me'
     assert loaded[model.id].tuning_reviewed
     assert 'other' in loaded
-    assert model_values(loaded[model.id]) == values
+    assert model_values(loaded[model.id]) == {**values, **EXTENDED_DEFAULTS}
 
 
 @pytest.mark.parametrize('changes', [

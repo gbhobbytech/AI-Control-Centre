@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 from .config import ConfigError, load_app_config
+from .login_link import shown_log_lines
 from .manager import ServiceManager
 from .monitoring import create_gpu_monitor
 
@@ -27,10 +28,19 @@ def _print_models(config) -> None:
         state = "ready" if model.complete else "INCOMPLETE"
         split = f" split {len(model.shard_paths)}/{model.expected_shards}" if model.split else ""
         quant = f" [{model.quant}]" if model.quant else ""
-        print(f"{model_id}: {model.display_name}{quant} - {state}{split}")
+        vision = " vision" if model.vision and model.projector_path else ""
+        print(f"{model_id}: {model.display_name}{quant} - {state}{split}{vision}")
         print(f"  {model.path}")
         if model.warning:
             print(f"  warning: {model.warning}")
+    from .models import scan_gguf
+
+    scan = scan_gguf(config.settings.llm_model_roots)
+    supporting = (*scan.projectors, *scan.auxiliary)
+    if supporting:
+        print("\nSupporting files (not offered as models):")
+        for item in supporting:
+            print(f"  {item.path} - {item.reason}")
 
 
 def _show_model(config, model_id: str) -> None:
@@ -58,12 +68,96 @@ def _show_model(config, model_id: str) -> None:
         print(f"cache_type_k: {model.cache_type_k}")
     if model.cache_type_v:
         print(f"cache_type_v: {model.cache_type_v}")
+    print(f"engine: {model.engine or 'default'}")
+    print(f"gpu_allocation: {model.gpu_strategy or 'manual'}")
+    if model.gpu_strategy == "fit":
+        print(f"fit_target_mib: {model.fit_target_mib or 1024}")
+    for name in ("threads", "threads_batch", "block_count"):
+        if getattr(model, name) is not None:
+            print(f"{name}: {getattr(model, name)}")
+    if model.projector_path is not None:
+        how = "found with the model" if model.projector_auto else "chosen"
+        print(f"projector: {model.projector_path} ({how})")
+    print(f"vision: {str(bool(model.vision and model.projector_path)).lower()}")
+    if model.extra_args:
+        print(f"extra_args: {' '.join(model.extra_args)}")
     if model.estimated_vram_mib is not None:
         print(f"estimated_vram_mib: {model.estimated_vram_mib}")
     if model.warning:
         print(f"warning: {model.warning}")
     if model.notes:
         print(f"notes: {model.notes}")
+
+
+def format_discovery(report, home: Path | None = None) -> list[str]:
+    from .discovery import portable_path
+
+    def show(path) -> str:
+        return portable_path(path, home) if path is not None else "-"
+
+    lines: list[str] = []
+    for title, items, empty in (
+        ("llama.cpp (llama-server)", report.llama_cpp, "No llama-server found."),
+        ("ComfyUI", report.comfyui, "No ComfyUI installation found."),
+    ):
+        lines.append(title)
+        if not items:
+            lines.append(f"  {empty}")
+        for item in items:
+            marker = "*" if item.recommended else " "
+            state = "OK" if item.usable else "PROBLEM"
+            lines.append(f" {marker} {show(item.path)}  [{state}, {item.source}]")
+            if item.kind == "comfyui" and item.executable is not None:
+                lines.append(f"      python: {show(item.executable)}")
+            for problem in item.problems:
+                lines.append(f"      problem: {problem}")
+            for note in item.notes:
+                lines.append(f"      note: {note}")
+        lines.append("")
+    lines.append("* = recommended. Discovery only inspects files; nothing was started or changed.")
+    return lines
+
+
+def format_agent_discovery(agents, home: Path | None = None) -> list[str]:
+    from .discovery import portable_path
+
+    def show(path) -> str:
+        return portable_path(path, home) if path is not None else "-"
+
+    lines = ["Agents"]
+    for item in agents:
+        info = item.preset.agent
+        lines.append(f"  {item.preset.display_name}: {item.state}")
+        for install in item.installs:
+            marker = "*" if install.recommended else " "
+            state = "OK" if install.usable else "PROBLEM"
+            lines.append(f"   {marker} {show(install.path)}  [{state}, {install.source}]")
+            for problem in install.problems:
+                lines.append(f"       problem: {problem}")
+        if not item.installs and info is not None:
+            lines.append(f"      not found. To install: {info.install_command or info.install_hint}")
+            if info.install_command and info.install_hint:
+                lines.append(f"      {info.install_hint}")
+    lines.append("")
+    return lines
+
+
+def _discover(config_dir: Path) -> int:
+    from .agent_discovery import discover_agents
+    from .discovery import discover_installations
+
+    services = {}
+    engines = {}
+    try:
+        loaded = load_app_config(config_dir)
+        services, engines = loaded.services, loaded.settings.engines
+    except (ConfigError, OSError, ValueError) as exc:
+        print(f"Note: current configuration not loaded ({exc}); searching common locations only.\n")
+    for line in format_discovery(discover_installations(services, engines=engines)):
+        print(line)
+    for line in format_agent_discovery(discover_agents(services)):
+        print(line)
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -126,6 +220,10 @@ def build_parser() -> argparse.ArgumentParser:
     show = model_sub.add_parser("show", help="Show one model")
     show.add_argument("model")
 
+    sub.add_parser(
+        "discover",
+        help="List llama.cpp, ComfyUI and agent tools found on this machine (changes nothing)",
+    )
     sub.add_parser("stop-all", help="Stop launcher-owned services in reverse dependency order")
     sub.add_parser("gpu", help="Show current GPU status")
     sub.add_parser("gui", help="Open the graphical control centre")
@@ -137,6 +235,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.command == "discover":
+        return _discover(args.config_dir.expanduser())
 
     try:
         config = load_app_config(args.config_dir.expanduser())
@@ -195,7 +296,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "logs":
-            for line in manager.get(args.service).logs(args.lines):
+            opted_in = bool(getattr(config.services.get(args.service), "open_url_from_log", False))
+            for line in shown_log_lines(opted_in, manager.get(args.service).logs(args.lines)):
                 print(line)
             return 0
 

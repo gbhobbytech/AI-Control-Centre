@@ -4,6 +4,37 @@ Notable changes to AI Control Centre are recorded here.
 
 This file is intentionally concise. Detailed implementation history remains available in the Git commit log.
 
+## 1.3.0
+
+- Optional task environments, including Image with ComfyUI, and a Setup Wizard rebuilt around them.
+- Agent onboarding: Add an Agent finds installed agent tools (OpenCode, DeepSeek Harness) and adds them.
+- Agent launch choice on the main window: **Harness only** or **Harness + local inference**, remembered per harness. Local inference can be started or stopped while the agent keeps running.
+- OpenCode support: detection, manual selection and a terminal preset. OpenCode's configuration and credentials are never touched; its background server is never stopped.
+- Several llama.cpp installations: discovered side by side and chosen per model; existing single-engine setups are unchanged.
+- GGUF discovery reads file headers: vision projectors, adapters and speculative-decoding heads are no longer offered as models (or as the lightest Prompt Helper model); projectors are paired with their model when certain and can be chosen by hand.
+- Model tuning: automatic GPU fitting as an alternative to fixed GPU layers, CPU thread counts, vision projector, inference engine and advanced arguments. Settings an older llama.cpp does not support are named before launch.
+- An externally started llama-server already serving the requested model is used as it is; a caution appears before starting GPU work while other programs hold the GPU memory.
+- Appearance is built on the shared Enlighten UI design system (vendored, pinned), adding a "system" appearance that follows the desktop.
+- Stopped services no longer linger as zombie processes.
+- Tests no longer depend on the developer's own installations.
+
+See `docs/v1.3.0-notes.md` for decisions, verification results and known limitations.
+
+## Unreleased
+
+- Added `uses_local_model` for Agent harnesses. A harness that manages its own model or provider (for example a tool configured for a cloud service) can now run without starting the local llama.cpp server.
+- Settings and the Setup Wizard grey out the Agent model list for such a harness, keep the previous choice, and explain why.
+- The custom harness dialog has a "This agent uses the local model" option.
+- AI Control Centre still does not manage cloud access, API keys or provider settings.
+- Added agent presets: a preset can now describe an agent tool (opens in a browser, in a terminal, or runs in the background; whether it uses the local model; how to find and install it) and add both its service and its Agent harness. DeepSeek Harness and OpenCode are included. Presets hold no provider settings or credentials.
+- Added agent discovery: `ai-control-centre discover` now also reports whether DeepSeek Harness and OpenCode are installed, ready to add, already set up or in need of attention, and shows how to install a missing one. It also checks that a runtime an agent needs, such as Node, is present. Discovery only reads files; it never runs or installs anything.
+- Added **Add an Agent** to Setup and Settings. It lists agents found on this computer, asks only for the folder the agent should work in, tries the agent once and says in plain words whether it works, then adds it. Choosing an agent that is already set up is one click. "Something else" adds any other program by asking how it should open (terminal window, web browser or background) and which model it uses; for a web tool the try finds its address and login behaviour automatically. Nothing is saved until Setup or Settings is saved.
+- Tokens that appear in an agent's log are hidden before anything is shown.
+- Added **open with login address**. A web agent that prints a login token when it starts (DeepSeek Harness) can opt in with `open_url_from_log = true`; Open then finds that address in the current run's log and opens it, so there is no need to dig it out of the log. The address is used once and is never saved, shown or exported. The Logs window and `ai-control-centre logs` hide it for these services. An address from an earlier run is never used.
+- The agent lists in Setup and Settings now describe each agent in plain words (for example "OpenCode - opens in a terminal window, uses its own model") instead of showing internal ids, and mark agents that are not saved yet.
+- Removing an agent now explains what will happen: whether it is the agent currently chosen for Agent (which then becomes unavailable), whether it was never saved, and that its program is not uninstalled.
+- Renamed the old agent buttons to "Scan Existing Services" and "Group Services…" (the old Scan and Custom Harness behaviour is unchanged).
+
 ## 1.1.1
 
 - Added power-of-two sliders for model context and maximum reply tokens.

@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 
-from .domain import HarnessConfig, ProcessServiceConfig, ServiceConfig
+from .domain import HarnessConfig, ProcessServiceConfig, ServiceConfig, TerminalServiceConfig
 
 _AGENT_HINTS = (
     "agent",
@@ -20,6 +20,95 @@ _AGENT_HINTS = (
     "deepseek",
     "dsh",
 )
+
+
+_LAUNCH_PHRASES = {
+    "browser": "opens in your web browser",
+    "terminal": "opens in a terminal window",
+    "background": "runs in the background",
+}
+_LAUNCH_ORDER = ("browser", "terminal", "background")
+
+
+def harness_summary(
+    harness: HarnessConfig,
+    services: Mapping[str, ServiceConfig],
+    pending_launch: Mapping[str, str] | None = None,
+) -> str:
+    """One plain sentence about an agent, for lists: how it opens and which model it uses.
+
+    ``pending_launch`` maps the service ids of agents that have been added but
+    not saved yet to their launch style ("browser", "terminal", "background").
+    """
+    pending_launch = pending_launch or {}
+    missing = [sid for sid in harness.services if sid not in services and sid not in pending_launch]
+    parts: list[str] = []
+    if missing:
+        parts.append("not set up yet (" + ", ".join(missing) + " missing)")
+    else:
+        launches: set[str] = set()
+        for sid in harness.services:
+            service = services.get(sid)
+            if service is None:
+                launches.add(pending_launch[sid])
+            elif isinstance(service, TerminalServiceConfig):
+                launches.add("terminal")
+            elif sid == harness.open_service and service.open_url:
+                launches.add("browser")
+            else:
+                launches.add("background")
+        parts.append(_LAUNCH_PHRASES[next(kind for kind in _LAUNCH_ORDER if kind in launches)])
+    parts.append("uses your local model" if harness.uses_local_model else "uses its own model")
+    text = ", ".join(parts)
+    if any(sid in pending_launch for sid in harness.services):
+        text += " (not saved yet)"
+    return text
+
+
+def harness_requires_local_inference(harness: HarnessConfig, services: Mapping[str, ServiceConfig]) -> bool:
+    """True when a harness service depends on a model-loading service.
+
+    Such a harness (for example one whose service declares
+    dependencies = ["llama"]) always starts local inference, so "Harness
+    only" is not available for it.
+    """
+    pending = list(harness.services)
+    seen: set[str] = set()
+    while pending:
+        service_id = pending.pop()
+        if service_id in seen or service_id not in services:
+            continue
+        seen.add(service_id)
+        service = services[service_id]
+        if _service_is_main_llm(service):
+            return True
+        pending.extend(service.dependencies)
+    return False
+
+
+def starts_local_inference(harness: HarnessConfig, services: Mapping[str, ServiceConfig]) -> bool:
+    """The launch configuration that will really be used for this harness."""
+    return harness.uses_local_model or harness_requires_local_inference(harness, services)
+
+
+def local_inference_endpoint(
+    profile_services: tuple[str, ...], services: Mapping[str, ServiceConfig]
+) -> str | None:
+    """The OpenAI-compatible address of the local model server a profile starts.
+
+    Agents reach the local model through their own provider settings; this is
+    the base URL to use there, for example http://127.0.0.1:8080/v1.
+    """
+    from urllib.parse import urlsplit
+
+    for service_id in profile_services:
+        service = services.get(service_id)
+        if service is None or not _service_is_main_llm(service) or service.health is None:
+            continue
+        parsed = urlsplit(service.health.url)
+        if parsed.scheme in {"http", "https"} and parsed.netloc:
+            return f"{parsed.scheme}://{parsed.netloc}/v1"
+    return None
 
 
 def _slug(text: str) -> str:

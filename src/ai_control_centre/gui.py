@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import argparse
 import queue
+import subprocess
 import threading
 from collections.abc import Callable
+from dataclasses import replace as dc_replace
 from pathlib import Path
 
 try:
@@ -14,29 +16,41 @@ except ImportError as exc:  # pragma: no cover - depends on host packaging
         "Tkinter is not available. Install the distribution package that provides Python Tk support."
     ) from exc
 
-from .config import ConfigError, load_app_config
-from .domain import ProcessServiceConfig, ServiceState
-from .manager import ServiceManager
-from .harnesses import visible_service_ids
+from .config import ConfigError, load_app_config, profile_base_services
+from .environments import evaluate_profile
+from .ui_utils import HoverTip
+from .feedback import (
+    EXTERNAL_DETAIL,
+    STATE_LABELS,
+    attention_items,
+    attention_key,
+    attention_text,
+    attention_visible,
+    failure_advice,
+    gpu_memory_warning,
+    startup_error_text,
+    task_tooltip,
+)
+from .domain import ProcessServiceConfig, ServiceState, TASK_IDS
+from .manager import ConflictError, ModelChangeError, ServiceManager, SwitchRequired
+from .harnesses import (
+    harness_requires_local_inference,
+    local_inference_endpoint,
+    starts_local_inference,
+    visible_service_ids,
+)
+from .login_link import shown_log_lines
 from .models import smallest_complete_model
-from .monitoring import GpuStatus, HostStatus, LinuxHostMonitor, create_gpu_monitor
-from .preferences import save_window_size
+from .monitoring import GpuStatus, HostStatus, LinuxHostMonitor, create_gpu_monitor, describe_gpu_memory, settle_gpu_memory
+from .preferences import save_dismissed_attention, save_harness_launch_mode, save_window_size
 from .prompt_client import PromptClient, prompt_service_action, select_prompt
 from .settings_ui import SettingsWindow, SetupWizard
 from .theme import apply_theme, style_classic
 from .tuning import is_llama_service
 
-_STATE_LABELS = {
-    ServiceState.STOPPED: "Stopped",
-    ServiceState.STARTING: "Starting",
-    ServiceState.READY: "Ready",
-    ServiceState.RUNNING_NOT_READY: "Starting",
-    ServiceState.EXTERNAL: "External",
-    ServiceState.ERROR: "Error",
-    ServiceState.UNKNOWN: "Unknown",
-}
+_STATE_LABELS = STATE_LABELS
 
-_TASK_IDS = ("coding", "chat", "agent", "image")
+_TASK_IDS = TASK_IDS
 _TASK_DEFAULT = "Task default"
 
 
@@ -66,6 +80,7 @@ class ControlCentreWindow(tk.Tk):
         self.status_var = tk.StringVar(value="Ready - choose a task")
         self.model_var = tk.StringVar(value=_TASK_DEFAULT)
         self.task_buttons = {}
+        self.task_tips = {}
         self.state_labels = {}
         self.service_vars: dict[str, tuple[tk.StringVar, tk.StringVar]] = {}
         self.service_rows: dict[str, tuple[tk.Widget, ...]] = {}
@@ -90,7 +105,13 @@ class ControlCentreWindow(tk.Tk):
         self.after(150, self._poll_status)
         self.after(250, self._poll_system)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
-        if force_setup or not self.config_data.settings.setup_completed:
+        if (
+            force_setup
+            or not self.config_data.settings.setup_completed
+            or self.config_data.settings.setup_review_pending
+        ):
+            # A v1.2 setup opens on the wizard's welcome page: keep it as it is,
+            # or review it. Closing the wizard leaves everything working.
             self.after(500, self._open_setup_wizard)
 
     def _restore_window_size(self) -> None:
@@ -151,6 +172,7 @@ class ControlCentreWindow(tk.Tk):
                 )
             button.configure(style='Task.TButton')
             self.task_buttons[profile_id] = button
+            self.task_tips[profile_id] = HoverTip(button, "")
             button.grid(
                 row=0, column=column, sticky="ew", padx=(0 if column == 0 else 4, 4)
             )
@@ -159,8 +181,28 @@ class ControlCentreWindow(tk.Tk):
             row=0, column=4, sticky="ew", padx=(4, 0)
         )
 
+        # Shown only when an environment the user turned on cannot run.
+        self.attention_row = ttk.Frame(task)
+        self.attention_row.grid(row=1, column=0, columnspan=5, sticky="ew", pady=(10, 0))
+        self.attention_row.columnconfigure(0, weight=1)
+        self.attention_var = tk.StringVar(value="")
+        ttk.Label(
+            self.attention_row, textvariable=self.attention_var, style="Starting.TLabel", wraplength=560
+        ).grid(row=0, column=0, sticky="w")
+        ttk.Button(
+            self.attention_row, text="Fix in Setup…", style="Quiet.TButton", command=self._fix_in_setup
+        ).grid(row=0, column=1, sticky="e", padx=(8, 0))
+        dismiss = ttk.Button(
+            self.attention_row, text="Dismiss", style="Quiet.TButton", command=self._dismiss_attention
+        )
+        dismiss.grid(row=0, column=2, sticky="e", padx=(4, 0))
+        HoverTip(dismiss, "Hide this message. It comes back if the problems change.")
+        self._attention_key = None
+        self.attention_row.grid_remove()
+        self._attention_page = None
+
         model_row = ttk.Frame(task)
-        model_row.grid(row=1, column=0, columnspan=5, sticky="ew", pady=(12, 0))
+        model_row.grid(row=2, column=0, columnspan=5, sticky="ew", pady=(12, 0))
         model_row.columnconfigure(1, weight=1)
         ttk.Label(model_row, text="LLM override:").grid(
             row=0, column=0, sticky="w", padx=(0, 8)
@@ -177,6 +219,7 @@ class ControlCentreWindow(tk.Tk):
         self._rebuild_model_menu()
         self.model_button.grid(row=0, column=1, sticky="ew")
         ttk.Button(model_row, text="Tune model…", command=self._open_model_tuning).grid(row=0, column=2, padx=(10, 0))
+        self._build_agent_row(task)
 
         message = ttk.Frame(outer)
         message.grid(row=2, column=0, sticky="ew", pady=(0, 10))
@@ -202,51 +245,8 @@ class ControlCentreWindow(tk.Tk):
             row=0, column=2, sticky="w", padx=(16, 0)
         )
 
-        row = 1
-        for service_id, config in self.config_data.services.items():
-            if service_id == self.prompt_config.service and service_id != "llama":
-                continue
-            state_var = tk.StringVar(value="Checking...")
-            detail_var = tk.StringVar(value="")
-            self.service_vars[service_id] = (state_var, detail_var)
-
-            ttk.Label(services, text=config.display_name).grid(
-                row=row, column=0, sticky="w", pady=4
-            )
-            state_label = ttk.Label(services, textvariable=state_var, width=18)
-            state_label.grid(row=row, column=1, sticky="w", padx=(16, 0), pady=4)
-            self.state_labels[service_id] = state_label
-            ttk.Label(services, textvariable=detail_var).grid(
-                row=row, column=2, sticky="ew", padx=(16, 10), pady=4
-            )
-            ttk.Button(
-                services,
-                text="Start",
-                width=8,
-                command=lambda sid=service_id: self._start_service(sid),
-            ).grid(row=row, column=3, padx=3)
-            ttk.Button(
-                services,
-                text="Stop",
-                width=8,
-                command=lambda sid=service_id: self._stop_service(sid),
-            ).grid(row=row, column=4, padx=3)
-            ttk.Button(
-                services,
-                text="Open",
-                width=8,
-                command=lambda sid=service_id: self._open_service(sid),
-            ).grid(row=row, column=5, padx=3)
-            ttk.Button(
-                services,
-                text="Logs",
-                style="Quiet.TButton",
-                width=8,
-                command=lambda sid=service_id: self._show_logs(sid),
-            ).grid(row=row, column=6, padx=3)
-            self.service_rows[service_id] = tuple(services.grid_slaves(row=row))
-            row += 1
-        self._update_visible_service_rows()
+        self.services_frame = services
+        self._build_service_rows()
 
         workspace = ttk.Panedwindow(outer, orient=tk.HORIZONTAL)
         workspace.grid(row=4, column=0, sticky="nsew")
@@ -256,6 +256,269 @@ class ControlCentreWindow(tk.Tk):
         workspace.add(prompt_panel, weight=3)
         self._build_system_panel(system_panel)
         self._build_prompt_panel(prompt_panel)
+
+    # --- Agent launch configuration -------------------------------------------
+
+    def _build_agent_row(self, task: ttk.LabelFrame) -> None:
+        """Harness only / Harness + local inference, for the selected Agent harness."""
+        self.agent_row = ttk.Frame(task)
+        self.agent_row.grid(row=3, column=0, columnspan=5, sticky="ew", pady=(10, 0))
+        self.agent_row.columnconfigure(4, weight=1)
+        self.agent_mode_var = tk.StringVar(value="harness")
+        self.agent_name_var = tk.StringVar(value="")
+        self.agent_hint_var = tk.StringVar(value="")
+        ttk.Label(self.agent_row, text="Agent:").grid(row=0, column=0, sticky="w", padx=(0, 8))
+        ttk.Label(self.agent_row, textvariable=self.agent_name_var, font="AppHeading").grid(
+            row=0, column=1, sticky="w", padx=(0, 16)
+        )
+        self.agent_only_radio = ttk.Radiobutton(
+            self.agent_row, text="Harness only", value="harness",
+            variable=self.agent_mode_var, command=self._agent_mode_changed,
+        )
+        self.agent_only_radio.grid(row=0, column=2, sticky="w", padx=(0, 12))
+        self.agent_local_radio = ttk.Radiobutton(
+            self.agent_row, text="Harness + local inference", value="local",
+            variable=self.agent_mode_var, command=self._agent_mode_changed,
+        )
+        self.agent_local_radio.grid(row=0, column=3, sticky="w")
+        self.agent_only_tip = HoverTip(
+            self.agent_only_radio,
+            "Start only the agent. No local model is loaded and no GPU memory is reserved; "
+            "the agent uses the providers set up inside it.",
+        )
+        HoverTip(
+            self.agent_local_radio,
+            "Start the local llama.cpp server with the Agent model first, wait until it is ready, "
+            "then start the agent. The agent can use it alongside its other providers.",
+        )
+        ttk.Label(self.agent_row, textvariable=self.agent_hint_var, style="Muted.TLabel", wraplength=900).grid(
+            row=0, column=4, sticky="w", padx=(24, 0)
+        )
+        self.agent_row.grid_remove()
+
+    def _agent_harness(self):
+        profile = self.config_data.profiles.get("agent")
+        if profile is None or not profile.harness or not self.config_data.settings.environment_enabled("agent"):
+            return None, None
+        return profile, self.config_data.harnesses.get(profile.harness)
+
+    def _agent_model_service(self, profile) -> str | None:
+        for service_id in profile.services:
+            config = self.config_data.services.get(service_id)
+            if isinstance(config, ProcessServiceConfig) and config.uses_model:
+                return service_id
+        return None
+
+    def _refresh_agent_row(self) -> None:
+        if not hasattr(self, "agent_row"):
+            return
+        profile, harness = self._agent_harness()
+        if harness is None:
+            self.agent_row.grid_remove()
+            return
+        services = self.config_data.services
+        required = harness_requires_local_inference(harness, services)
+        local = starts_local_inference(harness, services)
+        self.agent_name_var.set(harness.display_name)
+        self.agent_mode_var.set("local" if local else "harness")
+        self.agent_only_radio.configure(state="disabled" if required else "normal")
+        if required:
+            self.agent_only_tip.text = f"{harness.display_name} depends on the local model server, so it always starts it."
+            hint = f"{harness.display_name} needs the local model, so local inference always starts."
+        elif local:
+            endpoint = local_inference_endpoint(profile.services, services)
+            model = self._model_display(profile.default_model) if profile.default_model else "no model chosen"
+            hint = f"Local model: {model}" + (f" at {endpoint}" if endpoint else "")
+        else:
+            hint = f"Starts {harness.display_name} only; it uses the providers set up inside it."
+        self.agent_hint_var.set(hint)
+        self.agent_row.grid()
+
+    def _agent_mode_changed(self) -> None:
+        profile, harness = self._agent_harness()
+        if harness is None:
+            return
+        wanted = self.agent_mode_var.get() == "local"
+        if wanted == harness.uses_local_model:
+            return
+        if self.operation_busy or self.prompt_busy:
+            self.status_var.set("Wait for the current operation before changing how Agent starts.")
+            self._refresh_agent_row()
+            return
+        try:
+            save_harness_launch_mode(self.config_dir, harness.id, wanted)
+        except Exception as exc:  # noqa: BLE001 - configuration UI boundary
+            messagebox.showerror("Agent", f"Could not save the Agent launch setting:\n\n{exc}", parent=self)
+            self._refresh_agent_row()
+            return
+        updated = dc_replace(harness, uses_local_model=wanted)
+        self.config_data = dc_replace(
+            self.config_data, harnesses={**self.config_data.harnesses, harness.id: updated}
+        )
+        self.manager = ServiceManager(self.config_data)
+        self._update_capabilities()
+        label = "Harness + local inference" if wanted else "Harness only"
+        self.status_var.set(f"Agent will start as {label}.")
+        self._offer_local_inference_change(profile, updated, wanted)
+
+    def _confirm_gpu_headroom(self, service_ids) -> bool:
+        """Ask first when other programs hold most of the GPU memory (see feedback.gpu_memory_warning)."""
+        try:
+            order = self.manager.dependency_order(service_ids)
+        except (KeyError, RuntimeError):
+            return True
+        services = self.config_data.services
+        starts_gpu = any(
+            getattr(services.get(sid), "gpu", False) and not self._service_active(sid) for sid in order
+        )
+        owned_gpu = any(
+            getattr(service, "gpu", False) and self._service_active(sid, owned_only=True)
+            for sid, service in services.items()
+        )
+        warning = gpu_memory_warning(
+            getattr(self, "_last_gpu", None), starts_gpu_work=starts_gpu, owned_gpu_running=owned_gpu
+        )
+        if warning is None:
+            return True
+        return messagebox.askyesno("GPU memory in use", warning + "\n\nStart anyway?", parent=self)
+
+    def _service_active(self, service_id: str, *, owned_only: bool = False) -> bool:
+        status = getattr(self, "_last_snapshot", {}).get(service_id)
+        if status is None or isinstance(status, Exception):
+            return False
+        states = {ServiceState.READY, ServiceState.RUNNING_NOT_READY}
+        if not owned_only:
+            states.add(ServiceState.EXTERNAL)
+        return status.state in states
+
+    def _offer_local_inference_change(self, profile, harness, local: bool) -> None:
+        """While the agent runs, start or stop only the local model server; the agent keeps running."""
+        if not any(self._service_active(sid) for sid in harness.services):
+            return
+        llama = self._agent_model_service(profile)
+        if llama is None:
+            return
+        name = harness.display_name
+        if local and not self._service_active(llama):
+            if messagebox.askyesno(
+                "Agent",
+                f"{name} is running. Start local inference now?\n\n{name} keeps running; "
+                "it can use the local model once the server is ready.",
+                parent=self,
+            ):
+                self._start_local_inference(llama, profile.default_model)
+        elif not local and self._service_active(llama, owned_only=True):
+            if messagebox.askyesno(
+                "Agent",
+                f"Stop local inference to free its memory?\n\n{name} keeps running "
+                "and can continue with its other providers.",
+                parent=self,
+            ):
+                self._stop_service(llama)
+
+    def _start_local_inference(self, service_id: str, model_id: str | None, *, stop_conflicts=False, replace_model=False) -> None:
+        if model_id is None:
+            self.status_var.set("Choose a model for Agent in Settings before starting local inference.")
+            return
+        if not self._review_model_before_start([service_id], model_id):
+            return
+        if not (stop_conflicts or replace_model) and not self._confirm_gpu_headroom([service_id]):
+            return
+
+        def retry(reason: str) -> None:
+            self._start_local_inference(
+                service_id, model_id,
+                stop_conflicts=stop_conflicts or reason == "conflict",
+                replace_model=replace_model or reason == "model",
+            )
+
+        self._run_worker(
+            f"Starting local inference with {self._model_display(model_id)}...",
+            lambda: self.manager.start_service(
+                service_id, model_id=model_id, stop_conflicts=stop_conflicts,
+                replace_model=replace_model, after_stops=self._after_switch_stops,
+            ),
+            retry,
+        )
+
+    def _build_service_rows(self) -> None:
+        """One row per service. Rebuilt when the set of services changes."""
+        row = 1
+        for service_id, config in self.config_data.services.items():
+            if service_id == self.prompt_config.service and service_id != "llama":
+                continue
+            state_var = tk.StringVar(value="Checking...")
+            detail_var = tk.StringVar(value="")
+            self.service_vars[service_id] = (state_var, detail_var)
+
+            ttk.Label(self.services_frame, text=config.display_name).grid(
+                row=row, column=0, sticky="w", pady=4
+            )
+            state_label = ttk.Label(self.services_frame, textvariable=state_var, width=18)
+            state_label.grid(row=row, column=1, sticky="w", padx=(16, 0), pady=4)
+            self.state_labels[service_id] = state_label
+            ttk.Label(self.services_frame, textvariable=detail_var).grid(
+                row=row, column=2, sticky="ew", padx=(16, 10), pady=4
+            )
+            ttk.Button(
+                self.services_frame,
+                text="Start",
+                width=8,
+                command=lambda sid=service_id: self._start_service(sid),
+            ).grid(row=row, column=3, padx=3)
+            ttk.Button(
+                self.services_frame,
+                text="Stop",
+                width=8,
+                command=lambda sid=service_id: self._stop_service(sid),
+            ).grid(row=row, column=4, padx=3)
+            ttk.Button(
+                self.services_frame,
+                text="Open",
+                width=8,
+                command=lambda sid=service_id: self._open_service(sid),
+            ).grid(row=row, column=5, padx=3)
+            ttk.Button(
+                self.services_frame,
+                text="Logs",
+                style="Quiet.TButton",
+                width=8,
+                command=lambda sid=service_id: self._show_logs(sid),
+            ).grid(row=row, column=6, padx=3)
+            self.service_rows[service_id] = tuple(self.services_frame.grid_slaves(row=row))
+            row += 1
+        self._update_visible_service_rows()
+
+    def _shown_service_ids(self) -> list[str]:
+        return [
+            service_id
+            for service_id in self.config_data.services
+            if not (service_id == self.prompt_config.service and service_id != "llama")
+        ]
+
+    def _sync_service_rows(self) -> None:
+        """After a reload, add rows for new services and drop removed ones."""
+        if list(self.service_vars) == self._shown_service_ids():
+            return
+        for widgets in self.service_rows.values():
+            for widget in widgets:
+                widget.destroy()
+        self.service_rows.clear()
+        self.service_vars.clear()
+        self.state_labels.clear()
+        self._build_service_rows()
+
+    def _sync_task_buttons(self) -> None:
+        """Task buttons follow the current profiles, e.g. after Setup adds Image."""
+        for profile_id, button in self.task_buttons.items():
+            profile = self.config_data.profiles.get(profile_id)
+            if profile is None:
+                button.configure(text=profile_id.title(), command="")
+            else:
+                button.configure(
+                    text=profile.display_name,
+                    command=lambda pid=profile_id: self._start_profile(pid),
+                )
 
     def _update_visible_service_rows(self) -> None:
         """Show only the selected agent harness; preserve all service controllers."""
@@ -473,6 +736,8 @@ class ControlCentreWindow(tk.Tk):
         self.prompt_client = PromptClient(self.prompt_config)
         self.gpu_monitor = create_gpu_monitor(config.settings.gpu_backend)
         self._rebuild_model_menu()
+        self._sync_task_buttons()
+        self._sync_service_rows()
         self._update_capabilities()
         self._update_visible_service_rows()
         self.status_var.set("Configuration saved and reloaded")
@@ -518,8 +783,25 @@ class ControlCentreWindow(tk.Tk):
                 return False
         return True
 
-    def _open_setup_wizard(self) -> None:
-        SetupWizard(self, self.config_dir, self.config_data, self._reload_configuration)
+    def _open_setup_wizard(self, start_page: str | None = None) -> None:
+        SetupWizard(self, self.config_dir, self.config_data, self._reload_configuration, start_page=start_page)
+
+    def _dismiss_attention(self) -> None:
+        key = self._attention_key
+        self.attention_row.grid_remove()
+        if key is None:
+            return
+        try:
+            save_dismissed_attention(self.config_dir, key)
+        except Exception as exc:  # noqa: BLE001 - preference write is best-effort
+            self.status_var.set(f"Could not remember the dismissal: {exc}")
+        self.config_data = dc_replace(
+            self.config_data,
+            settings=dc_replace(self.config_data.settings, dismissed_attention=key),
+        )
+
+    def _fix_in_setup(self) -> None:
+        self._open_setup_wizard(self._attention_page)
 
     def _rescan_models(self) -> None:
         before = set(self.config_data.models)
@@ -532,29 +814,8 @@ class ControlCentreWindow(tk.Tk):
             self.status_var.set(f"Model rescan complete - {len(after)} model(s) available")
 
     def _task_capability(self, profile_id: str) -> tuple[bool, str]:
-        profile = self.config_data.profiles.get(profile_id)
-        if profile is None:
-            return False, f"{profile_id.title()} is not configured."
-        for service_id in profile.services:
-            if service_id not in self.config_data.services:
-                return False, f"Required service '{service_id}' is not configured."
-        if profile_id in {"coding", "chat", "agent"}:
-            model_id = profile.default_model
-            model = self.config_data.models.get(model_id) if model_id else None
-            if model is None or not model.complete:
-                return False, f"{profile.display_name} needs a complete default model."
-            if not model.tuning_reviewed:
-                return False, f"{model.display_name} needs launch configuration."
-        if profile_id == "agent":
-            if not profile.harness:
-                return False, "Agent unavailable - no Agent harness is configured."
-            harness = self.config_data.harnesses.get(profile.harness)
-            if harness is None:
-                return False, "Agent unavailable - the selected harness is missing."
-            missing = [sid for sid in harness.services if sid not in self.config_data.services]
-            if missing:
-                return False, "Agent harness has missing service(s): " + ", ".join(missing)
-        return True, "Ready"
+        status = evaluate_profile(self.config_data, profile_id)
+        return status.available, status.reason
 
     def _prompt_helper_capability(self) -> tuple[bool, str]:
         prompt = self.prompt_config
@@ -582,9 +843,23 @@ class ControlCentreWindow(tk.Tk):
     def _update_capabilities(self) -> None:
         self.capability_reasons = {}
         for profile_id, button in self.task_buttons.items():
-            available, reason = self._task_capability(profile_id)
-            self.capability_reasons[profile_id] = reason
-            button.configure(state="normal" if available else "disabled")
+            status = evaluate_profile(self.config_data, profile_id)
+            self.capability_reasons[profile_id] = status.reason
+            button.configure(state="normal" if status.available else "disabled")
+            tip = self.task_tips.get(profile_id)
+            if tip is not None:
+                tip.text = task_tooltip(status)
+        items = attention_items(self.config_data)
+        self._attention_key = attention_key(items) if items else None
+        if attention_visible(items, self.config_data.settings.dismissed_attention):
+            self.attention_var.set(attention_text(items))
+            self._attention_page = items[0].setup_page
+            self.attention_row.grid()
+        else:
+            self.attention_var.set("")
+            self._attention_page = None
+            self.attention_row.grid_remove()
+        self._refresh_agent_row()
         prompt_available, prompt_reason = self._prompt_helper_capability()
         self.capability_reasons["prompt_helper"] = prompt_reason
         if hasattr(self, "improve_button"):
@@ -662,11 +937,23 @@ class ControlCentreWindow(tk.Tk):
             if any(
                 isinstance(self.config_data.services[sid], ProcessServiceConfig)
                 and self.config_data.services[sid].uses_model
-                for sid in self.manager.dependency_order(profile.services)
+                for sid in self.manager.dependency_order(
+                    profile_base_services(profile, self.config_data.harnesses)
+                )
             )
             else None
         )
-        if not self._review_model_before_start(profile.services, model):
+        if not self._review_model_before_start(
+            profile_base_services(profile, self.config_data.harnesses), model
+        ):
+            return False
+        first_attempt = not (stop_conflicts or replace_model)
+        if (
+            first_attempt
+            and profile_id != self.prompt_config.startup_profile
+            and not self._confirm_gpu_headroom(self.manager._profile_services(profile))
+        ):
+            self.status_var.set("Start cancelled")
             return False
         model_text = f" with {self._model_display(model)}" if model else ""
 
@@ -677,6 +964,7 @@ class ControlCentreWindow(tk.Tk):
                 stop_conflicts=stop_conflicts,
                 replace_model=replace_model,
                 model_id=model,
+                after_stops=self._after_switch_stops,
             )
 
         def retry(reason: str) -> None:
@@ -713,6 +1001,9 @@ class ControlCentreWindow(tk.Tk):
         model = self._model_for_service(service_id)
         if not self._review_model_before_start([service_id], model):
             return
+        if not (stop_conflicts or replace_model) and not self._confirm_gpu_headroom([service_id]):
+            self.status_var.set("Start cancelled")
+            return
 
         def operation():
             return self.manager.start_service(
@@ -720,6 +1011,7 @@ class ControlCentreWindow(tk.Tk):
                 stop_conflicts=stop_conflicts,
                 replace_model=replace_model,
                 model_id=model,
+                after_stops=self._after_switch_stops,
             )
 
         def retry(reason: str) -> None:
@@ -752,11 +1044,19 @@ class ControlCentreWindow(tk.Tk):
             success_callback=lambda _results: self._set_active_task(None),
         )
 
+    def _opens_with_login_address(self, service_id: str) -> bool:
+        return bool(getattr(self.config_data.services.get(service_id), "open_url_from_log", False))
+
     def _open_service(self, service_id: str) -> None:
-        if not self.manager.get(service_id).open():
+        controller = self.manager.get(service_id)
+        if not controller.open():
             self.status_var.set(
                 f"No openable interface configured for {self.config_data.services[service_id].display_name}"
             )
+            return
+        note = getattr(controller, "last_open_note", None)
+        if note:
+            self.status_var.set(note)
 
     def _show_logs(self, service_id: str) -> None:
         try:
@@ -764,6 +1064,7 @@ class ControlCentreWindow(tk.Tk):
         except Exception as exc:  # noqa: BLE001 - controlled UI boundary
             messagebox.showerror("Logs", str(exc), parent=self)
             return
+        lines = shown_log_lines(self._opens_with_login_address(service_id), lines)
         window = tk.Toplevel(self)
         window.title(
             f"{self.config_data.services[service_id].display_name} - Recent logs"
@@ -845,7 +1146,7 @@ class ControlCentreWindow(tk.Tk):
         if status.state == ServiceState.STOPPED:
             return state, "Not running"
         if status.state == ServiceState.EXTERNAL:
-            return "Ready (external)", "Responding; not controlled by AI Control Centre"
+            return "Ready (external)", EXTERNAL_DETAIL
         if status.state == ServiceState.RUNNING_NOT_READY:
             if service_id == self.prompt_config.service:
                 model_id = self.manager.running_model_id(service_id)
@@ -863,6 +1164,38 @@ class ControlCentreWindow(tk.Tk):
             return state, status.detail
         return state, status.detail
 
+    def _show_failure(self, exc: Exception) -> None:
+        """Name the affected service, suggest a next step, and offer its log or Setup."""
+        advice = failure_advice(exc, self.config_data)
+        text = advice.as_text()
+        if advice.setup_page:
+            if messagebox.askyesno(advice.title, text + "\n\nOpen Setup now?", parent=self):
+                self._open_setup_wizard(advice.setup_page)
+        elif advice.log_path is not None and advice.service_id in self.config_data.services:
+            if messagebox.askyesno(advice.title, text + "\n\nShow its log now?", parent=self):
+                self._show_logs(advice.service_id)
+        else:
+            messagebox.showerror(advice.title, text, parent=self)
+
+    def _after_switch_stops(self, results) -> None:
+        """Runs on the worker thread after a switch stopped services, before starting.
+
+        Waits briefly for GPU memory use to settle and records it for the
+        status line. Information only: it never blocks the start.
+        """
+        stopped_gpu = any(
+            getattr(self.config_data.services.get(service_id), "gpu", False)
+            for service_id, status in results
+            if status.state == ServiceState.STOPPED
+        )
+        note = None
+        if stopped_gpu:
+            try:
+                note = describe_gpu_memory(settle_gpu_memory(self.gpu_monitor))
+            except Exception:  # noqa: BLE001 - monitoring is informational
+                note = None
+        self._switch_note = note
+
     def _retry_with_permission(
         self,
         exc: Exception,
@@ -870,25 +1203,18 @@ class ControlCentreWindow(tk.Tk):
     ) -> tuple[bool, bool]:
         if retry_callback is None:
             return False, False
-        text = str(exc)
-        if "Retry with --stop-conflicts" in text:
-            approved = messagebox.askyesno(
-                "Resource conflict",
-                f"{text}\n\nStop the launcher-owned conflicting service(s) and continue?",
-                parent=self,
-            )
-            if approved:
-                retry_callback("conflict")
-            return True, approved
-        if "Retry with --replace-model" in text:
-            approved = messagebox.askyesno(
-                "Change loaded model",
-                f"{text}\n\nStop affected launcher-owned services, load the requested model and continue?",
-                parent=self,
-            )
-            if approved:
-                retry_callback("model")
-            return True, approved
+        if not isinstance(exc, SwitchRequired):
+            return False, False
+        plan = exc.plan
+        title = "Change loaded model" if isinstance(exc, ModelChangeError) else "Switch GPU workload"
+        if plan.blocked:
+            # Externally started services are never stopped automatically.
+            messagebox.showwarning(title, plan.describe(), parent=self)
+            return True, False
+        approved = messagebox.askyesno(title, plan.describe() + "\n\nContinue?", parent=self)
+        if approved:
+            retry_callback("conflict" if isinstance(exc, ConflictError) else "model")
+        return True, approved
         return False, False
 
     def _task_input(self) -> str:
@@ -1071,7 +1397,9 @@ class ControlCentreWindow(tk.Tk):
                             f"{self.config_data.services[service_id].display_name}: {status.state.value}"
                             for service_id, status in results
                         )
-                        self.status_var.set(summary)
+                        note = getattr(self, "_switch_note", None)
+                        self._switch_note = None
+                        self.status_var.set(f"{summary}. {note}" if note else summary)
                     else:
                         self.status_var.set(description.replace("...", " complete"))
                     if success_callback is not None:
@@ -1080,6 +1408,7 @@ class ControlCentreWindow(tk.Tk):
                 elif kind == "operation_error":
                     description, exc, retry_callback, error_callback = payload
                     self.operation_busy = False
+                    self._switch_note = None
                     handled, retrying = self._retry_with_permission(exc, retry_callback)
                     if not retrying and error_callback is not None:
                         error_callback(exc)
@@ -1089,7 +1418,7 @@ class ControlCentreWindow(tk.Tk):
                     else:
                         self._set_active_task('custom')
                         self.status_var.set(f"Could not complete operation: {exc}")
-                        messagebox.showerror("AI Control Centre", str(exc), parent=self)
+                        self._show_failure(exc)
                     self._refresh_all()
                 elif kind == "prompt_success":
                     self.refined_text.delete("1.0", "end")
@@ -1125,6 +1454,7 @@ class ControlCentreWindow(tk.Tk):
         self.after(100, self._drain_events)
 
     def _apply_status_snapshot(self, snapshot: dict[str, object]) -> None:
+        self._last_snapshot = dict(snapshot)
         counts: dict[str, int] = {}
         for service_id, value in snapshot.items():
             if service_id not in self.service_vars:
@@ -1188,6 +1518,7 @@ class ControlCentreWindow(tk.Tk):
             self.prompt_helper_var.set("Stopped")
 
     def _apply_system(self, gpu: GpuStatus, host: HostStatus) -> None:
+        self._last_gpu = gpu
         if not gpu.available:
             self.gpu_name_var.set(f"Unavailable ({gpu.detail})")
             self.vram_var.set("Unavailable")
@@ -1252,12 +1583,40 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _show_startup_error(config_dir: Path, exc: Exception) -> None:
+    """A visible error when launched from the desktop, where stdout is not seen."""
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        return  # no display; the message was printed
+    root.title("AI Control Centre")
+    frame = ttk.Frame(root, padding=16)
+    frame.pack(fill="both", expand=True)
+    ttk.Label(frame, text=startup_error_text(config_dir, exc), wraplength=520, justify="left").pack(anchor="w")
+    buttons = ttk.Frame(frame)
+    buttons.pack(anchor="e", pady=(14, 0))
+
+    def open_folder() -> None:
+        target = config_dir if config_dir.is_dir() else config_dir.parent
+        try:
+            subprocess.Popen(["xdg-open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            messagebox.showinfo("AI Control Centre", f"Open this folder in your file manager:\n{target}", parent=root)
+
+    ttk.Button(buttons, text="Open configuration folder", command=open_folder).pack(side="left")
+    ttk.Button(buttons, text="Close", command=root.destroy).pack(side="left", padx=(8, 0))
+    root.mainloop()
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    config_dir = args.config_dir.expanduser()
     try:
-        app = ControlCentreWindow(args.config_dir.expanduser(), force_setup=args.setup)
+        load_app_config(config_dir)
+        app = ControlCentreWindow(config_dir, force_setup=args.setup)
     except (ConfigError, FileNotFoundError, RuntimeError, ValueError) as exc:
         print(f"ERROR: {exc}")
+        _show_startup_error(config_dir, exc)
         return 1
     app.mainloop()
     return 0

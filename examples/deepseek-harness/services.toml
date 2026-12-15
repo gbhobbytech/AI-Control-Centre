@@ -12,6 +12,8 @@ executable = "~/ai/apps/deepseek-harness/node_modules/.bin/dsh"
 cwd = "~/Documents/deepseek-harness/default-workspace"
 args = ["web", "--no-open", "--host", "127.0.0.1", "--port", "3080"]
 open_url = "http://127.0.0.1:3080"
+# Open uses the token address that dsh prints at start-up (never stored).
+open_url_from_log = true
 dependencies = ["llama"]
 stop_timeout = 10
 log_max_bytes = 2000000
